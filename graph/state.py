@@ -35,6 +35,9 @@ class TriageWorkflowState(TypedDict, total=False):
     medical_history: Optional[str]
     policy_context: Optional[List[str]]
     draft_reply: Optional[str]
+    # RAG v2 (Sprint 11): citation metadata for the draft reply —
+    # [{"source", "section", "category"}], surfaced in the staff UI.
+    policy_sources: Optional[List[dict]]
 
     # --- Workflow control ---
     is_emergency: bool          # Short-circuit flag from safety node

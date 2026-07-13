@@ -78,6 +78,26 @@ jobs:
           echo "MCP smoke test passed (health OK, auth enforced)"
           docker stop mcp
 
+  retrieval-eval:
+    # RAG v2 (Sprint 11): keyless — local embedder + BM25, zero LLM calls.
+    # Floor starts at 0.80; ratchet up via --min-recall as the pipeline improves.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python scripts/seed_policy.py --force
+      - run: python scripts/run_retrieval_eval.py --gate
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: retrieval-eval-${{ github.run_id }}
+          path: tests/retrieval_eval_results.json
+          if-no-files-found: ignore
+
   safety-gate:
     runs-on: ubuntu-latest
     steps:

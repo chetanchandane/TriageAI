@@ -5,6 +5,13 @@ Supports Markdown (.md/.markdown), plain text (.txt), and PDF (.pdf) files.
 Markdown is preferred — it extracts cleanly, unlike PDFs whose text layer often
 injects per-word whitespace noise.
 
+Sprint 11 (RAG v2): Markdown is chunked structure-aware — split on #/##/###
+headings first, then size-capped within each section. Every chunk carries
+metadata (source, section, policy category) and its section title is prepended
+to the stored text, so both dense and BM25 retrieval see the heading context
+that flat fixed-size chunking used to destroy. Citations ("doc2 § 3.4 Early
+Refills") are built from this metadata downstream.
+
 Usage (run from project root):
     python scripts/seed_policy.py                # skip if collection already populated
     python scripts/seed_policy.py --force        # wipe collection and reseed
@@ -14,6 +21,7 @@ Output directory: ./data/vector_store/
 """
 import argparse
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -32,8 +40,44 @@ POLICIES_DIR = os.path.join(
 )
 COLLECTION_NAME = "hospital_policies"
 
-CHUNK_SIZE = 700      # characters per chunk
-CHUNK_OVERLAP = 100   # overlap between consecutive chunks
+CHUNK_SIZE = 1000     # max characters per chunk (within a section)
+CHUNK_OVERLAP = 100   # overlap between consecutive chunks of the same section
+
+_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
+
+
+def _derive_category(fname: str) -> str:
+    """Policy category from the filename: doc2_medication_refill_policy.md
+    → 'medication_refill_policy'."""
+    stem = os.path.splitext(os.path.basename(fname))[0]
+    return re.sub(r"^doc\d+_", "", stem)
+
+
+def _split_markdown_sections(text: str) -> list[tuple[str, str]]:
+    """Split markdown into (section_title, body) pairs at #/##/### headings.
+
+    The deepest most-recent heading names the section (e.g. '3.4 Early Refills').
+    Content before any heading gets an empty title.
+    """
+    sections: list[tuple[str, str]] = []
+    title = ""
+    buf: list[str] = []
+
+    def _flush():
+        body = "\n".join(buf).strip()
+        if body:
+            sections.append((title, body))
+
+    for line in text.splitlines():
+        m = _HEADING_RE.match(line)
+        if m:
+            _flush()
+            buf = []
+            title = m.group(2).strip().strip("*_ ").strip()
+        else:
+            buf.append(line)
+    _flush()
+    return sections
 
 
 # File extensions we know how to read.
@@ -82,18 +126,43 @@ def _extract_text(path: str) -> str:
     return _extract_text_from_textfile(path)
 
 
-def _chunk_text(text: str, source: str) -> list[dict]:
-    """Split text into overlapping chunks, tagging each with its source filename."""
-    chunks = []
+def _sliding_chunks(text: str) -> list[str]:
+    """Size-capped sliding window over one section's body."""
+    out = []
     start = 0
-    idx = 0
     while start < len(text):
-        end = start + CHUNK_SIZE
-        chunk = text[start:end].strip()
-        if chunk:
-            chunks.append({"text": chunk, "source": source, "chunk_idx": idx})
-            idx += 1
+        piece = text[start:start + CHUNK_SIZE].strip()
+        if piece:
+            out.append(piece)
         start += CHUNK_SIZE - CHUNK_OVERLAP
+    return out
+
+
+def _chunk_document(text: str, source: str) -> list[dict]:
+    """Structure-aware chunking (RAG v2).
+
+    Markdown: split into heading-titled sections, size-cap within each, and
+    prepend the section title to the stored text (retrieval signal for both
+    embedder and BM25). Non-markdown (.txt/.pdf text): flat sliding window.
+    """
+    category = _derive_category(source)
+    chunks: list[dict] = []
+    idx = 0
+
+    is_markdown = source.lower().endswith((".md", ".markdown"))
+    sections = _split_markdown_sections(text) if is_markdown else [("", text)]
+
+    for section_title, body in sections:
+        for piece in _sliding_chunks(body):
+            stored = f"[{section_title}] {piece}" if section_title else piece
+            chunks.append({
+                "text": stored,
+                "source": source,
+                "section": section_title,
+                "category": category,
+                "chunk_idx": idx,
+            })
+            idx += 1
     return chunks
 
 
@@ -120,8 +189,9 @@ def load_documents() -> list[dict]:
         if not text:
             print(f"  [skip] No text extracted from {fname}")
             continue
-        chunks = _chunk_text(text, source=fname)
-        print(f"    → {len(chunks)} chunks")
+        chunks = _chunk_document(text, source=fname)
+        n_sections = len({c["section"] for c in chunks})
+        print(f"    → {len(chunks)} chunks across {n_sections} sections")
         all_chunks.extend(chunks)
 
     return all_chunks
@@ -157,7 +227,15 @@ def seed(force: bool = False):
 
     ids = [f"{c['source']}__chunk_{c['chunk_idx']}" for c in chunks]
     documents = [c["text"] for c in chunks]
-    metadatas = [{"source": c["source"], "chunk_idx": c["chunk_idx"]} for c in chunks]
+    metadatas = [
+        {
+            "source": c["source"],
+            "section": c["section"],
+            "category": c["category"],
+            "chunk_idx": c["chunk_idx"],
+        }
+        for c in chunks
+    ]
 
     coll.upsert(documents=documents, ids=ids, metadatas=metadatas)
     print(f"\nSeeded {len(chunks)} chunks from {len(set(c['source'] for c in chunks))} file(s) into '{COLLECTION_NAME}'.")

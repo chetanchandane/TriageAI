@@ -405,14 +405,22 @@ def draft_reply_node(state: TriageWorkflowState) -> dict[str, Any]:
     message = state.get("message", "")
     triage_result = state.get("triage_result") or {}
 
+    policy_sources: list[dict] = []
     try:
-        from agents.policy_agent import get_relevant_policy, generate_draft_reply
-        policy_chunks = get_relevant_policy(message, triage_result.get("summary", ""))
+        from agents.policy_agent import search_policy, generate_draft_reply
+        query = f"{message}\n{triage_result.get('summary', '')}".strip()
+        policy_chunks = search_policy(query, top_k=3)
+        # RAG v2 (Sprint 11): citation metadata for the staff UI
+        # ("Grounded in: doc2_medication_refill_policy.md § 3.4 Early Refills").
+        policy_sources = [
+            {"source": c["source"], "section": c["section"], "category": c["category"]}
+            for c in policy_chunks
+        ]
         draft = generate_draft_reply(message, triage_result, policy_chunks)
     except Exception:
         draft = f"Thank you for contacting us regarding: {triage_result.get('summary', 'your concern')}. A staff member will review your message shortly."
 
-    return {"draft_reply": draft}
+    return {"draft_reply": draft, "policy_sources": policy_sources}
 
 
 # ---------------------------------------------------------------------------

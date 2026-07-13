@@ -627,6 +627,10 @@ def run_triage_workflow(
         # Round-trips through the UI so resume_workflow can find the run to score.
         triage_result["ls_run_id"] = ls_run_id
 
+    # RAG v2 (Sprint 11): surface draft citations to the UI.
+    if final.get("policy_sources"):
+        triage_result["policy_sources"] = final.get("policy_sources")
+
     # Determine if workflow was interrupted (no hitl_status means it paused before communication_node)
     hitl_status = final.get("hitl_status")
     if hitl_status:

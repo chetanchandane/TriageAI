@@ -33,6 +33,7 @@ python scripts/run_eval.py                  # all messages in tests/eval_dataset
 python scripts/run_eval.py --safety-only    # safety screen only, no triage LLM calls (fast)
 python scripts/run_eval.py --ids E01 FP02   # specific message IDs
 python scripts/run_context_urgency_eval.py  # context-vs-urgency eval (separate dataset)
+python scripts/run_retrieval_eval.py --gate # RAG retrieval eval (keyless: local embedder + BM25)
 
 # Load test (submits a dataset through the workflow into the message store)
 python scripts/generate_test_messages.py    # one-time: build the dataset

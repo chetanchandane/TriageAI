@@ -12,6 +12,8 @@ psycopg[binary]>=3.1.0
 langchain-google-genai>=2.0.0
 chromadb>=0.4.0
 chroma-mcp-server>=0.2.0
+# Sprint 11 (RAG v2): BM25 leg of hybrid retrieval (fail-open if missing)
+rank-bm25>=0.2.2
 langchain-mcp-adapters>=0.1.0
 nest-asyncio>=1.6.0
 resend>=2.0.0

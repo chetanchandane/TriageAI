@@ -1,25 +1,38 @@
 """
 MCP RAG tools: ChromaDB-backed policy search (local fallback).
 
-DEPRECATED (Sprint 4): When the Chroma MCP Server is running, the triage agent
-uses chroma_query_documents discovered via MultiServerMCPClient instead of this
-module. This local wrapper is retained as a fallback for when the MCP server is
-unavailable — the graph builder will include search_hospital_policy from
-graph/nodes.py in TRIAGE_TOOLS automatically.
+DEPRECATED as a direct import path (Sprint 4): when an MCP server is running,
+the triage agent uses the server-exposed search tool instead. Retained as the
+in-process fallback.
 
-Wraps get_relevant_policy from agents/policy_agent for agent/MCP use.
-ChromaDB initialization is lazy-loaded in agents/policy_agent.
+Sprint 11 (RAG v2): wraps agents.policy_agent.search_policy (hybrid BM25+dense
+with RRF fusion, relevance floor, citation metadata). Each returned chunk is
+prefixed with its citation "[source § section]" so the agent — and anything it
+writes — can name the policy it relied on. An empty result now genuinely means
+"no applicable policy", not "here are the 3 least-irrelevant chunks".
 """
 from typing import List
 
 
 def search_hospital_policy(query: str, top_k: int = 3) -> List[str]:
     """
-    RAG search: wrap get_relevant_policy from policy_agent.
-    Input: query string. Returns top_k (default 3) chunks from ChromaDB.
+    Hybrid RAG search over clinic policies.
+    Returns up to top_k citation-prefixed chunks; [] when nothing relevant.
     """
     try:
-        from agents.policy_agent import get_relevant_policy
-        return get_relevant_policy(query, "", top_k=top_k)
+        from agents.policy_agent import search_policy, format_citation
+        return [
+            f"[{format_citation(c)}]\n{c['text']}"
+            for c in search_policy(query, top_k=top_k)
+        ]
+    except Exception:
+        return []
+
+
+def search_hospital_policy_structured(query: str, top_k: int = 3) -> List[dict]:
+    """Structured variant: full chunk dicts with source/section/category/score."""
+    try:
+        from agents.policy_agent import search_policy
+        return search_policy(query, top_k=top_k)
     except Exception:
         return []
