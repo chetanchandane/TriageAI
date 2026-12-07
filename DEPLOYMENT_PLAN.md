@@ -17,7 +17,7 @@
 
 ```
                          ┌─────────────────────────────────────────────┐
-                         │                 AWS (us-east-1)             │
+                         │                 AWS (us-east-2)             │
   Patient / Staff        │                                             │
        │                 │  ┌──────────────────┐   Streamable-HTTP    │
        ▼  HTTPS          │  │  App Runner      │   (bearer token)      │
@@ -31,7 +31,8 @@
                          │           │                                 │
                          │   SSM Parameter Store (secrets)             │
                          │   CloudWatch (logs, alarms, dashboard)      │
-                         │   ECR (both images)                         │
+                         │   ECR (both images)
+                          │   GitHub Actions (keep-warm cron)           │
                          └───────────┼─────────────────────────────────┘
                                      │
               ┌──────────────────────┼──────────────────────┐
@@ -45,7 +46,7 @@
 
 | Concern | Choice | Why (and what to say in interviews) |
 |---|---|---|
-| Public compute | **AWS App Runner** for the Streamlit + LangGraph container | Managed HTTPS, custom domain, autoscaling, per-request vCPU billing. Roughly $5 to $7 per month for a 2 GB instance at portfolio traffic. Avoids the two big fixed costs: ALB (~$18/mo) and NAT gateway (~$32/mo). The interview line: "I chose App Runner over ALB + Fargate for the edge because at my traffic profile the load balancer would cost more than all compute combined; the same image redeploys to ECS behind an ALB unchanged when traffic justifies it." |
+| Public compute | **AWS App Runner** for the Streamlit + LangGraph container | Managed HTTPS, custom domain, autoscaling, per-request vCPU billing. Sized at 1 vCPU / 1 GB (~$3.50/month) — sufficient for portfolio traffic. Avoids the two big fixed costs: ALB (~$18/mo) and NAT gateway (~$32/mo). A GitHub Actions cron pings the app every 6 hours to keep it warm and avoid cold starts. The interview line: "I chose App Runner over ALB + Fargate for the edge because at my traffic profile the load balancer would cost more than all compute combined; the same image redeploys to ECS behind an ALB unchanged when traffic justifies it." |
 | Internal tool plane | **ECS Fargate Spot** for the MCP tool server | Gets real ECS/Fargate on the resume, costs ~$2 to $3 per month at 0.25 vCPU / 0.5 GB Spot, and is the architecturally honest home for an internal service. Reached from App Runner through a VPC connector + Cloud Map service discovery (default VPC, no NAT: the task only needs outbound via public subnet). |
 | Checkpoints + app data | **Supabase Postgres** (existing) | `PostgresSaver` support is already in the code. HITL interrupts must survive restarts; SQLite inside a container does not. Zero added cost. Document RDS Postgres as the company-context equivalent. |
 | Vector store | **ChromaDB baked into the MCP image at build time** (current approach, kept) | The policy corpus is 8 static markdown docs. Rebuilding the store per image build is deterministic, offline-safe, and versioned with the code. Migration to pgvector on Supabase is a documented phase 3 option if the corpus grows or needs runtime writes. |
@@ -67,14 +68,23 @@
 
 | Item | $/month (approx.) |
 |---|---|
-| App Runner (1 instance, 1–2 GB provisioned memory at ~$0.007/GB-hr, light active vCPU) | 5 – 10 |
-| ECS Fargate Spot (0.25 vCPU / 0.5 GB, 24/7) | 2 – 3 |
+| App Runner (1 instance, 1 GB provisioned memory, light active vCPU) | 3 – 5 |
+| ECS Fargate Spot (0.25 vCPU / 0.5 GB, 24/7) | 1 – 2 |
 | ECR storage, CloudWatch, SSM, S3 state | 1 – 2 |
-| Supabase, LangSmith, Resend | 0 (free tiers) |
+| Supabase (free tier + keep-warm cron) | 0 |
 | Gemini API | usage-based, low single digits |
-| **Total** | **~$8 – 15** (start at 1 GB; bump to 2 GB only if the container needs it) |
+| **Total AWS** | **~$5 – 9** |
+| **Total with Gemini API** | **~$8 – 20** (depends on message volume) |
 
 Verify current prices when implementing; these are July 2026 approximations.
+
+### 2.4 Supabase cold starts and fallback behavior
+
+Supabase free tier projects pause after ~7 days of inactivity. The first request after dormancy can take 10–30 seconds to wake up. To mitigate:
+
+- **Keep-warm cron** (`.github/workflows/keep-warm.yml`): GitHub Actions pings Supabase and App Runner every 6 hours to keep both warm at $0.
+- **Graceful fallback in code**: `graph/nodes.py:context_prep_node` detects Supabase unavailability and sets `supabase_available=False` in workflow state. The triage agent still works — it classifies using only the patient's message text, without medical history. The Streamlit UI shows a warning banner: *"Database temporarily unavailable. Patient history and message persistence may be limited until the database wakes up."*
+- **Message persistence**: `app/messages_store.py` falls back to in-memory demo storage when Supabase insert fails, so messages aren't lost.
 
 ---
 

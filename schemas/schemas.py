@@ -17,3 +17,6 @@ class TriageResult(BaseModel):
     summary: str = Field(description="A 1-sentence summary of the patient's request")
     checklist: List[str] = Field(description="A list of missing information needed from the patient")
     recommended_queue: str = Field(description="The staff department to route this to (e.g., Nursing, Billing, Front Desk)")
+    # Phase 1: single-shot classification fields
+    needs_clarification: bool = Field(description="True if critical info is missing that would change the classification", default=False)
+    suggested_question: Optional[str] = Field(description="If needs_clarification is true, the one question staff should ask the patient", default=None)

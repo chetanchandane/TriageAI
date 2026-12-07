@@ -1,0 +1,41 @@
+name: Destroy Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type 'DESTROY' to confirm infrastructure teardown"
+        required: true
+        default: ""
+
+jobs:
+  destroy:
+    runs-on: ubuntu-latest
+    if: github.event.inputs.confirm == 'DESTROY'
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-arn: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-2
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.6.0"
+      - name: Terraform Init
+        run: |
+          terraform init
+          working-directory: infra/envs/prod
+      - name: Terraform Destroy
+        run: |
+          terraform destroy -auto-approve \
+            -var="github_repository=${{ github.repository }}" \
+            working-directory: infra/envs/prod
+      - name: Notify complete
+        run: |
+          echo "Infrastructure destroyed successfully."
+          echo "AWS resources have been torn down. No further charges will accrue."

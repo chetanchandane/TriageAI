@@ -26,12 +26,28 @@ Usage:
     from telemetry import init_telemetry          # once, at service start
     from telemetry import workflow_span, span_trace_id, tool_span, log_staff_feedback
 """
+import socket
 import warnings
 from contextlib import contextmanager
 
 _initialized = False
 _enabled = False
 _tracer = None
+
+
+def _endpoint_reachable(endpoint: str, timeout: float = 1.0) -> bool:
+    """Quick TCP check: is the OTLP collector accepting connections?"""
+    try:
+        host = endpoint.replace("http://", "").replace("https://", "")
+        host = host.split("/")[0]
+        port = 6006  # default Phoenix OTLP port
+        if ":" in host:
+            host, port = host.split(":")
+            port = int(port)
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
 
 
 def init_telemetry(service_name: str | None = None) -> bool:
@@ -54,6 +70,12 @@ def init_telemetry(service_name: str | None = None) -> bool:
             return False
         if not endpoint.endswith("/v1/traces"):
             endpoint = endpoint + "/v1/traces"
+
+        # Fail-open: if the collector isn't reachable, don't enable tracing.
+        # Avoids noisy connection-refused errors from the exporter background thread.
+        if not _endpoint_reachable(endpoint):
+            return False
+
         name = service_name or settings.otel_service_name
 
         from opentelemetry import trace

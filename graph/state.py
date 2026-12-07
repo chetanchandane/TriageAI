@@ -43,6 +43,17 @@ class TriageWorkflowState(TypedDict, total=False):
     is_emergency: bool          # Short-circuit flag from safety node
     staff_approved: bool        # For Sprint 3 HITL
     hitl_status: Optional[str]  # "pending_review", "approved", "auto_completed"
+    # Phase 1: single-shot classification — agent flags missing info non-blockingly.
+    needs_clarification: bool   # True when the agent could not classify fully
+    suggested_question: Optional[str]  # Agent-suggested follow-up for staff/patient
+    # Phase 2: write-only HITL — True when the next action is a write (email, ER, dismiss)
+    pending_write: Optional[str]  # "send_email" | "route_er" | "dismiss" | None
+
+    # --- Tool call metrics (Phase 3) ---
+    tool_calls_made: Optional[List[dict]]  # [{"tool", "args", "success", "latency_ms", "error"}]
+
+    # --- External dependency availability (Phase 7) ---
+    supabase_available: bool    # True when Supabase is reachable for history/messages
 
     # --- Multimodal metadata (Sprint 5) ---
     file_uri: Optional[str]         # base64 data URI e.g. "data:image/jpeg;base64,..."

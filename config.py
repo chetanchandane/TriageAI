@@ -67,7 +67,7 @@ _DEFAULTS: dict[str, object] = {
     "supabase_service_role_key": "",
     # Email
     "resend_api_key": "",
-    "resend_from_email": "TriageAI <onboarding@resend.dev>",
+    "resend_from_email": "TriageAI <noreply@triageai.local>",
     # MCP tool plane (Sprint 9 deployment split)
     "mcp_server_url": "",
     "mcp_auth_token": "",
@@ -105,7 +105,7 @@ try:
         supabase_anon_key: str = ""
         supabase_service_role_key: str = ""
         resend_api_key: str = ""
-        resend_from_email: str = "TriageAI <onboarding@resend.dev>"
+        resend_from_email: str = "TriageAI <noreply@triageai.local>"
         mcp_server_url: str = ""
         mcp_auth_token: str = ""
         mcp_transport: str = "stdio"

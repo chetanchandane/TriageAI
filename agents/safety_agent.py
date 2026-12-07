@@ -136,5 +136,9 @@ def screen_for_emergency(patient_message: str) -> SafetyResult:
             triggered_by="none",
         )
 
-    prompt = _SCREENING_PROMPT.format(text=text[:2000])
+    # Redact PHI before sending to external LLM
+    from app.phi_redaction import redact_phi
+    safe_text = redact_phi(text)
+
+    prompt = _SCREENING_PROMPT.format(text=safe_text[:2000])
     return _llm_call(prompt)

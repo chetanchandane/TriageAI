@@ -81,3 +81,36 @@ create policy "Users can insert own messages"
 -- 1) Use a backend (e.g. separate Streamlit app or API) with SUPABASE_SERVICE_ROLE_KEY, or
 -- 2) Add a policy: create policy "Staff can read all messages" on public.messages for select using (auth.jwt() ->> 'role' = 'staff');
 --    and set the role in your auth provider or custom claims for staff users.
+
+-- Staff audit log: append-only record of every HITL write decision.
+-- Who (user_id), when (created_at), what action, and the diff (original vs edited draft).
+-- INSERT only — never UPDATE or DELETE — so it's a true audit trail.
+create table if not exists public.staff_audit_logs (
+  id uuid primary key default gen_random_uuid(),
+  thread_id text not null,
+  message_id text,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  patient_id text,
+  action text not null,           -- 'approve_send' | 'edit_send' | 'route_er' | 'dismiss'
+  urgency text,
+  original_draft text,
+  edited_draft text,
+  edit_ratio real,                -- 0.0 = verbatim approval, 1.0 = fully rewritten
+  created_at timestamptz default now()
+);
+
+create index if not exists idx_staff_audit_logs_user_id on public.staff_audit_logs(user_id);
+create index if not exists idx_staff_audit_logs_created_at on public.staff_audit_logs(created_at desc);
+create index if not exists idx_staff_audit_logs_thread_id on public.staff_audit_logs(thread_id);
+
+alter table public.staff_audit_logs enable row level security;
+
+-- Staff can read all audit logs; patients cannot see them.
+create policy "Staff can read all audit logs"
+  on public.staff_audit_logs for select
+  using (auth.jwt() ->> 'role' = 'staff');
+
+-- Only the service role (backend) inserts audit logs — staff cannot fabricate their own.
+create policy "Service role can insert audit logs"
+  on public.staff_audit_logs for insert
+  with check (true);

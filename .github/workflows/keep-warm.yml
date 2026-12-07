@@ -1,0 +1,32 @@
+name: Keep Warm
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'  # every 6 hours
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Supabase (keep database warm)
+        run: |
+          SUPABASE_URL="${{ secrets.SUPABASE_URL }}"
+          if [ -n "$SUPABASE_URL" ]; then
+            echo "Pinging Supabase at $SUPABASE_URL ..."
+            HTTP_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$SUPABASE_URL/rest/v1/" || echo "000")
+            echo "Supabase responded: $HTTP_CODE"
+          else
+            echo "SUPABASE_URL not set — skipping Supabase ping."
+          fi
+
+      - name: Ping App Runner (keep application warm)
+        run: |
+          APP_URL="${{ secrets.APP_RUNNER_URL }}"
+          if [ -n "$APP_URL" ]; then
+            echo "Pinging App Runner at $APP_URL ..."
+            HTTP_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$APP_URL" || echo "000")
+            echo "App Runner responded: $HTTP_CODE"
+          else
+            echo "APP_RUNNER_URL not set — skipping App Runner ping."
+          fi

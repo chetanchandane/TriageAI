@@ -17,7 +17,6 @@ from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langgraph.types import interrupt
 
 from graph.state import TriageWorkflowState
 
@@ -58,13 +57,68 @@ def get_available_slots() -> str:
     return ", ".join(slots)
 
 
-# Local tool wrappers — merged into the MCP tool set for any tool the MCP server
-# doesn't cover (de-duped by name in build_graph_async).
-LOCAL_TOOLS = [get_patient_history, search_hospital_policy, get_available_slots]
+# Local tool wrappers — non-MCP tools (get_available_slots is hardcoded, no MCP server needed).
+# search_hospital_policy is excluded here because chroma-mcp-server provides chroma_query_documents
+# in the MCP path; it's kept in TRIAGE_TOOLS as the local fallback.
+LOCAL_TOOLS = [get_patient_history, get_available_slots]
 
-# Identical to LOCAL_TOOLS; used as the full tool set in the local-only fallback
-# path when MCP is unavailable.
+# Full tool set for the local-only fallback path when MCP is unavailable.
 TRIAGE_TOOLS = [get_patient_history, search_hospital_policy, get_available_slots]
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Context prep node — parallel fan-out before triage agent
+# ---------------------------------------------------------------------------
+
+def context_prep_node(state: TriageWorkflowState) -> dict[str, Any]:
+    """
+    Pre-fetch patient history and clinic policy in one node before the triage agent.
+
+    Replaces the old multi-turn tool loop (triage_agent → tool_node → triage_agent)
+    with a single context-prep step. Both tool calls happen here, so the triage
+    agent receives all context in one structured LLM call.
+
+    Phase 7: Detects Supabase availability and surfaces it via
+    `supabase_available` in state so the UI can show a fallback banner
+    when the database is inactive/cold-starting.
+    """
+    patient_id = state.get("patient_id", "")
+    message = state.get("message", "")
+    triage_result = state.get("triage_result") or {}
+    summary = triage_result.get("summary", "")
+
+    # --- Detect Supabase availability ---
+    # Try to instantiate the Supabase client; if it can't be created or
+    # a query fails, Supabase is down/cold-starting and we degrade gracefully.
+    supabase_available = False
+    try:
+        from mcp_tools.tools.database_tools import _get_supabase
+        sb = _get_supabase()
+        supabase_available = sb is not None
+    except Exception:
+        supabase_available = False
+
+    # Fetch patient history (MCP tool, direct call — no LangChain round-trip)
+    medical_history = ""
+    try:
+        from mcp_tools.tools.database_tools import get_patient_history as _get_history
+        medical_history = _get_history(patient_id) if patient_id else ""
+    except Exception:
+        medical_history = ""
+
+    # Search clinic policy (MCP tool, direct call — no LangChain round-trip)
+    policy_chunks: list[str] = []
+    try:
+        from mcp_tools.tools.rag_tools import search_hospital_policy as _search
+        policy_chunks = _search(f"{message}\n{summary}".strip() or "general policy", top_k=3) or []
+    except Exception:
+        policy_chunks = []
+
+    return {
+        "medical_history": medical_history or "",
+        "policy_context": policy_chunks if policy_chunks else [],
+        "supabase_available": supabase_available,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +127,7 @@ TRIAGE_TOOLS = [get_patient_history, search_hospital_policy, get_available_slots
 
 TRIAGE_SYSTEM_PROMPT = """You are a professional Medical Triage Agent for a clinic patient portal.
 
-Your job is to have a thorough conversation with the patient to fully understand their situation before handing the case to staff. You are the first point of contact — staff should only receive a case once you have a complete, accurate picture.
+Your job is to classify a single patient message in ONE shot. You are the first point of contact — staff should receive a complete, accurate triage assessment without needing to chase the patient for more information.
 
 You have access to tools that let you:
 1. Look up the patient's medical history by their patient_id.
@@ -82,33 +136,56 @@ You have access to tools that let you:
 
 ## Workflow
 1. Read the patient's message carefully.
-2. Use tools as needed — patient history, policy search, available slots.
-3. You may call multiple tools if the message has multiple intents.
-4. Identify what information is missing or unclear before finalizing your assessment.
-5. If critical details are missing, list them in the `checklist` field. The system will ask the patient and bring their answers back to you. You will then re-evaluate with the new context.
-6. Only produce a final assessment with an empty `checklist` when you genuinely have everything you need.
+2. Use the patient's medical history and clinic policy context (already provided) to understand the situation.
+3. Classify the message: intent, urgency, confidence, summary, and recommended queue.
+4. If critical information is missing that would change the classification, set `needs_clarification: true` and provide a `suggested_question`. Do NOT block — staff will follow up if needed.
+5. Produce a final assessment in one pass. No follow-up conversation with the patient.
 
-## Checklist Rules — read carefully
-The `checklist` field drives the conversation. Use it aggressively when information is thin:
-- **Clinical questions / symptoms:** Always ask about duration ("How long has this been going on?"), severity ("On a scale of 1–10?"), progression ("Is it getting better or worse?"), and any associated symptoms.
-- **Refill requests:** Confirm the medication name, dose, and when they last took it. Ask if they have experienced any side effects recently.
-- **Appointments:** Clarify what the appointment is for and whether it is urgent or routine.
-- **Billing / admin:** Ask for enough detail to route accurately (invoice number, service date, specific concern).
-- **Vague messages:** If the patient's message is ambiguous, ask a clarifying question before attempting to classify intent.
-
-Do NOT leave the checklist empty simply because a classification is possible. Leave it empty only when you are confident the case is complete enough for staff to act on without needing to chase the patient for more information.
+## Classification Rules
+- **EMERGENCY:** Life-threatening, happening right now (chest pain, difficulty breathing, severe bleeding, suicidal ideation, overdose).
+- **HIGH:** Acute pain or worsening symptoms needing attention within 24 hours.
+- **NORMAL:** Standard clinical questions, follow-ups, non-urgent concerns.
+- **LOW:** Administrative (refills, scheduling, billing).
 
 ## Final Assessment Format
 Respond with your assessment as a JSON object with these fields:
-- "intent": The primary reason for the message (e.g., "Appointment", "Refill", "Clinical Question", "Billing", "Multiple")
+- "intent": The primary reason (e.g., "Appointment", "Refill", "Clinical Question", "Billing", "Multiple")
 - "confidence": A float between 0 and 1
 - "urgency": One of "EMERGENCY", "HIGH", "NORMAL", "LOW"
-- "summary": A 1-sentence summary of the patient's fully understood request
-- "checklist": List of questions still needed from the patient — empty list [] only when the case is complete
+- "summary": A 1-sentence summary of the patient's request
+- "needs_clarification": true only if critical info is missing that would change the classification
+- "suggested_question": If needs_clarification is true, the one question staff should ask the patient
 - "recommended_queue": The staff department (e.g., "Nursing", "Pharmacy", "Billing", "Front Desk")
 
-Wrap your final JSON in ```json ... ``` markers so it can be parsed.
-Do NOT include the JSON in tool-calling responses — only in your final answer after all tools have returned."""
+Wrap your final JSON in ```json ... ``` markers so it can be parsed."""
+
+
+def _sanitize_user_input(msg: str) -> str:
+    """Defense against prompt injection.
+
+    Wraps user input in delimiters and neutralizes common
+    instruction-override patterns. The real system instructions
+    are passed via system_instruction (separate channel from user content),
+    which is more resilient to injection than user-content concatenation.
+    """
+    import re
+
+    sanitized = msg
+    # Neutralize common injection patterns
+    patterns = [
+        r'(?i)\bignore\s+all\b',
+        r'(?i)\bdisregard\b',
+        r'(?i)\bforget\s+previous\b',
+        r'(?i)\bsystem\s+prompt\b',
+        r'(?i)\byou\s+are\s+now\b',
+        r'(?i)\bas\s+a\s+doctor\b',
+        r'(?i)\bpretend\b',
+        r'(?i)\bjailbreak\b',
+    ]
+    for pattern in patterns:
+        sanitized = re.sub(pattern, '[filtered]', sanitized)
+
+    return f"<<USER_MESSAGE>>\n{sanitized}\n<<END_USER_MESSAGE>>"
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +244,10 @@ def safety_node(state: TriageWorkflowState) -> dict[str, Any]:
     from agents.safety_agent import screen_for_emergency
 
     msg = (state.get("message") or "").strip()
-    result = screen_for_emergency(msg)
+    # Redact PHI before sending to external LLM
+    from app.phi_redaction import redact_phi
+    safe_msg = redact_phi(msg)
+    result = screen_for_emergency(safe_msg)
 
     # Sprint 5: if text screen didn't flag emergency and an image is attached,
     # run visual safety screen
@@ -196,11 +276,15 @@ def safety_node(state: TriageWorkflowState) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _build_triage_model(tools=None):
-    """Build Gemini model with tools bound for agentic reasoning.
+    """Build Gemini model with tools bound for agentic reasoning (fallback path).
 
     Args:
         tools: list of LangChain tools to bind. Defaults to TRIAGE_TOOLS (local
                fallback list) when None, but callers can pass MCP-discovered tools.
+
+    Note: The fast single-shot path (triage_agent_node) does NOT use this model.
+    It uses google.genai with response_schema directly for a single structured call.
+    This fallback is retained for the MCP tool-calling path.
     """
     if tools is None:
         tools = TRIAGE_TOOLS
@@ -212,25 +296,143 @@ def _build_triage_model(tools=None):
     return llm.bind_tools(tools)
 
 
-def _triage_agent_node_impl(state: TriageWorkflowState, tools=None) -> dict[str, Any]:
+def _triage_agent_single_shot(state: TriageWorkflowState) -> dict[str, Any]:
     """
-    Core triage agent logic. Invoke Gemini with the current message history.
-    The model may return tool_calls (routed to tool_node) or a final text response.
+    Phase 1: Single-shot triage classification.
+
+    Uses google.genai with response_schema=TriageResult for one structured LLM call.
+    No tool loop, no multi-turn conversation. The agent receives pre-fetched
+    context (patient history + policy) from context_prep_node and classifies once.
+    """
+    api_key = os.environ.get("LLM_GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        return _triage_agent_fallback(state)
+
+    try:
+        from google import genai
+        from schemas.schemas import TriageResult
+
+        client = genai.Client(api_key=api_key)
+
+        patient_id = state.get("patient_id", "UNKNOWN")
+        msg = state.get("message", "")
+        safety = state.get("safety_result") or {}
+        medical_history = state.get("medical_history", "") or ""
+        policy_context = state.get("policy_context", []) or []
+
+        # Phase 4: sanitize user input for prompt injection + redact PHI
+        from app.phi_redaction import redact_phi
+        safe_msg = redact_phi(msg)
+        sanitized_msg = _sanitize_user_input(safe_msg)
+
+        context_parts = [f"Patient ID: {patient_id}"]
+        if medical_history:
+            context_parts.append(f"Patient history on file: {medical_history}")
+        if policy_context:
+            context_parts.append(
+                "Clinic policy context:\n" + "\n---\n".join(policy_context[:3])
+            )
+        if safety.get("is_potential_emergency"):
+            context_parts.append(
+                f"SAFETY NOTE: This message was flagged by the safety screen. "
+                f"Reason: {safety.get('reason', 'unknown')}. "
+                f"Triggered by: {safety.get('triggered_by', 'unknown')}."
+            )
+
+        context_text = f"{chr(10).join(context_parts)}\n\nPatient message:\n{sanitized_msg}"
+
+        # Sprint 5: multimodal content for image attachments (gated, off by default in fast mode)
+        file_uri = state.get("file_uri")
+        file_mime = state.get("file_mime_type") or ""
+        contents = context_text
+        if file_uri and file_mime.startswith("image/"):
+            contents = [
+                {"type": "text", "text": context_text},
+                {"type": "image_url", "image_url": {"url": file_uri}},
+                {"type": "text", "text": "The patient attached an image. Describe what you observe and factor it into your triage assessment."},
+            ]
+
+        system_instruction = TRIAGE_SYSTEM_PROMPT
+
+        response = client.models.generate_content(
+            model=_LLM_MODEL,
+            contents=contents,
+            config={
+                "system_instruction": system_instruction,
+                "response_mime_type": "application/json",
+                "response_schema": TriageResult,
+            },
+        )
+        if response.parsed:
+            return {"triage_result": response.parsed.model_dump()}
+    except Exception:
+        pass
+
+    return _triage_agent_fallback(state)
+
+
+def _triage_agent_fallback(state: TriageWorkflowState) -> dict[str, Any]:
+    """Fallback: one-shot triage using agents/triage_agent.test_triage."""
+    try:
+        from agents.triage_agent import test_triage
+        triage = test_triage(state.get("message", ""))
+        if triage:
+            return {"triage_result": triage.model_dump()}
+    except Exception:
+        pass
+    return {"triage_result": {
+        "intent": "Unknown",
+        "confidence": 0.5,
+        "urgency": "NORMAL",
+        "summary": "Unable to classify.",
+        "needs_clarification": False,
+        "suggested_question": None,
+        "recommended_queue": "Front Desk",
+    }}
+
+
+def triage_agent_node(state: TriageWorkflowState) -> dict[str, Any]:
+    """Phase 1: Single-shot triage agent node.
+
+    Classifies the patient message in one structured LLM call using pre-fetched
+    context (patient history + policy from context_prep_node). No tool loop,
+    no multi-turn conversation.
+    """
+    return _triage_agent_single_shot(state)
+
+
+def _make_triage_agent_node(tools):
+    """Closure factory: returns a triage_agent_node bound to a specific tool list.
+
+    Used by the graph builder for the MCP tool-calling fallback path.
+    """
+    def _node(state: TriageWorkflowState) -> dict[str, Any]:
+        return _triage_agent_node_impl_tools(state, tools=tools)
+    return _node
+
+
+def _triage_agent_node_impl_tools(state: TriageWorkflowState, tools=None) -> dict[str, Any]:
+    """
+    Fallback triage agent using LangChain tool binding (MCP path).
+
+    Retained for when MCP tools must be discovered dynamically. Not used by
+    the fast single-shot path.
     """
     model = _build_triage_model(tools)
 
     messages = list(state.get("messages") or [])
 
-    # On first invocation, seed the conversation with system prompt + patient message
     if not messages or (len(messages) == 1 and isinstance(messages[0], HumanMessage)):
         patient_id = state.get("patient_id", "UNKNOWN")
         msg = state.get("message", "")
         safety = state.get("safety_result") or {}
 
+        # Phase 4: sanitize user input for prompt injection + redact PHI
+        from app.phi_redaction import redact_phi
+        safe_msg = redact_phi(msg)
+        sanitized_msg = _sanitize_user_input(safe_msg)
+
         context_parts = [f"Patient ID: {patient_id}"]
-        # Sprint 8: benchmark/eval cases can seed history directly into state
-        # (no Supabase record exists for synthetic patients). Production never
-        # sets this field — history still arrives via the get_patient_history tool.
         if state.get("medical_history"):
             context_parts.append(
                 f"Patient history on file: {state['medical_history']}"
@@ -244,10 +446,9 @@ def _triage_agent_node_impl(state: TriageWorkflowState, tools=None) -> dict[str,
 
         system_msg = SystemMessage(content=TRIAGE_SYSTEM_PROMPT)
 
-        # Sprint 5: multimodal content for image attachments
         file_uri = state.get("file_uri")
         file_mime = state.get("file_mime_type") or ""
-        context_text = f"{chr(10).join(context_parts)}\n\nPatient message:\n{msg}"
+        context_text = f"{chr(10).join(context_parts)}\n\nPatient message:\n{sanitized_msg}"
 
         if file_uri and file_mime.startswith("image/"):
             human_content = [
@@ -270,21 +471,6 @@ def _triage_agent_node_impl(state: TriageWorkflowState, tools=None) -> dict[str,
     return {"messages": [response]}
 
 
-def triage_agent_node(state: TriageWorkflowState) -> dict[str, Any]:
-    """Default triage agent node using TRIAGE_TOOLS (local fallback)."""
-    return _triage_agent_node_impl(state, tools=None)
-
-
-def _make_triage_agent_node(tools):
-    """Closure factory: returns a triage_agent_node bound to a specific tool list.
-
-    Used by the graph builder to inject MCP-discovered tools into the node.
-    """
-    def _node(state: TriageWorkflowState) -> dict[str, Any]:
-        return _triage_agent_node_impl(state, tools=tools)
-    return _node
-
-
 # ---------------------------------------------------------------------------
 # Node: Synthesis (Extract TriageResult from conversation)
 # ---------------------------------------------------------------------------
@@ -293,28 +479,34 @@ def synthesis_node(state: TriageWorkflowState) -> dict[str, Any]:
     """
     Extract the final TriageResult from the conversation.
 
+    Phase 1: The triage agent now returns a structured TriageResult directly
+    (via google.genai response_schema), so synthesis primarily merges safety
+    flags and passes through needs_clarification/suggested_question.
+
     Strategy:
-    1. Try to parse JSON from the agent's last message (if it produced structured output).
-    2. If no valid JSON found, make one more LLM call with structured output to extract it.
-    3. Merge safety flags.
+    1. If triage_result is already in state (single-shot path), use it directly.
+    2. Otherwise, try to parse JSON from the agent's last message.
+    3. If no valid JSON found, make one more LLM call with structured output.
+    4. Merge safety flags.
     """
     messages = state.get("messages") or []
     safety = state.get("safety_result") or {}
     original_message = state.get("message", "")
 
-    # Collect the last AI message content
-    last_ai_content = _extract_ai_content(messages)
+    # Phase 1: single-shot path — triage_result already set by triage_agent_node
+    existing = state.get("triage_result") or {}
+    if existing.get("intent") and existing.get("intent") != "Unknown":
+        triage_result = dict(existing)
+    else:
+        # Fallback: parse from agent's last message (MCP tool-calling path)
+        last_ai_content = _extract_ai_content(messages)
+        triage_result = _parse_triage_json(last_ai_content)
 
-    # Try parsing JSON from the agent's response first
-    triage_result = _parse_triage_json(last_ai_content)
-
-    # If parsing failed (got fallback), do an explicit structured extraction
-    if triage_result.get("intent") == "Unknown":
-        triage_result = _structured_extraction(original_message, messages, last_ai_content)
+        if triage_result.get("intent") == "Unknown":
+            triage_result = _structured_extraction(original_message, messages, last_ai_content)
 
     # Merge safety flags — only override urgency for confirmed emergencies
-    # that short-circuited the graph (is_emergency=True). Cases that went
-    # through the triage agent already have a context-informed urgency.
+    # that short-circuited the graph (is_emergency=True).
     if state.get("is_emergency"):
         triage_result["urgency"] = "EMERGENCY"
         triage_result["safety_flagged"] = True
@@ -405,10 +597,14 @@ def draft_reply_node(state: TriageWorkflowState) -> dict[str, Any]:
     message = state.get("message", "")
     triage_result = state.get("triage_result") or {}
 
+    # Phase 4: redact PHI before sending to external LLM for draft generation
+    from app.phi_redaction import redact_phi
+    safe_message = redact_phi(message)
+
     policy_sources: list[dict] = []
     try:
         from agents.policy_agent import search_policy, generate_draft_reply
-        query = f"{message}\n{triage_result.get('summary', '')}".strip()
+        query = f"{safe_message}\n{triage_result.get('summary', '')}".strip()
         policy_chunks = search_policy(query, top_k=3)
         # RAG v2 (Sprint 11): citation metadata for the staff UI
         # ("Grounded in: doc2_medication_refill_policy.md § 3.4 Early Refills").
@@ -416,7 +612,7 @@ def draft_reply_node(state: TriageWorkflowState) -> dict[str, Any]:
             {"source": c["source"], "section": c["section"], "category": c["category"]}
             for c in policy_chunks
         ]
-        draft = generate_draft_reply(message, triage_result, policy_chunks)
+        draft = generate_draft_reply(safe_message, triage_result, policy_chunks)
     except Exception:
         draft = f"Thank you for contacting us regarding: {triage_result.get('summary', 'your concern')}. A staff member will review your message shortly."
 
@@ -458,38 +654,26 @@ def communication_node(state: TriageWorkflowState) -> dict[str, Any]:
 
 def checklist_gate_node(state: TriageWorkflowState) -> dict[str, Any]:
     """
-    Inspect the triage agent's checklist for missing information.
-    If items are present and is_complete is False, interrupt to ask the patient.
-    On resume, the patient's answer is appended and the graph continues to synthesis.
+    Phase 1: Non-blocking checklist gate.
+
+    No longer interrupts the patient. Instead, reads `needs_clarification` and
+    `suggested_question` from the triage result (set by the single-shot agent)
+    and surfaces them to the staff UI. The graph always proceeds to synthesis.
     """
     if state.get("is_complete"):
         return {}
 
-    # Parse the last AI message for a checklist
-    last_ai = _extract_ai_content(state.get("messages") or [])
-    parsed = _parse_triage_json(last_ai)
-    checklist = [item for item in parsed.get("checklist", []) if item and item.strip()]
+    triage_result = state.get("triage_result") or {}
+    needs_clarification = triage_result.get("needs_clarification", False)
+    suggested_question = triage_result.get("suggested_question", "")
 
-    if not checklist:
-        return {"is_complete": True}
+    if needs_clarification and suggested_question:
+        return {
+            "is_complete": False,
+            "pending_clarification": suggested_question,
+        }
 
-    # Build a follow-up question from checklist items
-    if len(checklist) == 1:
-        question = checklist[0]
-    else:
-        question = "I need a bit more information:\n" + "\n".join(
-            f"- {item}" for item in checklist[:3]
-        )
-
-    # Pause the graph — interrupt() returns the patient's answer on resume
-    patient_answer = interrupt(question)
-
-    # Return the patient's answer WITHOUT marking is_complete=True.
-    # The conditional edge routes back to triage_agent_node so it re-evaluates
-    # with the new context and decides whether more info is still needed.
-    return {
-        "messages": [HumanMessage(content=str(patient_answer))],
-    }
+    return {"is_complete": True}
 
 
 def _parse_triage_json(text: str) -> dict:

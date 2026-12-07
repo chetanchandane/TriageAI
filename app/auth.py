@@ -16,6 +16,32 @@ _SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY")
 # In-memory demo store when Supabase is not configured (email -> {password, full_name, patient_id, user_id})
 _demo_users: dict = {}
 
+# Pre-seed demo accounts for public visitors — no OTP email step needed.
+# Founders/recruiters can log in instantly with these credentials for
+# walkthrough videos. Demo accounts have NO rate limit so multiple people
+# testing the demo (e.g., from a video) don't hit a dead end.
+# Real users who register their own accounts get the 3-messages-per-day cap.
+_demo_users["demo@triageai.local"] = {
+    "password": "demo123",
+    "full_name": "Demo User",
+    "patient_id": "PAT-DEMO001",
+    "user_id": "demo-user-001",
+    "demo_account": True,
+    "unlimited_messages": True,
+}
+# Demo staff account — reviews triage results, approves HITL write actions.
+# Staff accounts are distinguished by having staff=True so the UI can show
+# staff-only tabs/features if needed in the future.
+_demo_users["staff@triageai.local"] = {
+    "password": "staff123",
+    "full_name": "Staff Reviewer",
+    "patient_id": "PAT-STAFF001",
+    "user_id": "staff-user-001",
+    "staff": True,
+    "demo_account": True,
+    "unlimited_messages": True,
+}
+
 # Lazy Supabase client
 _supabase = None
 
@@ -214,16 +240,39 @@ def register(email: str, password: str, full_name: str) -> tuple[Optional[str], 
 
 
 def login(email: str, password: str) -> tuple[Optional[str], Optional[dict]]:
-    """Log in. Returns (error_message, None) or (None, user_info dict with user_id, email, full_name, patient_id)."""
+    """Log in. Returns (error_message, None) or (None, user_info dict with user_id, email, full_name, patient_id).
+
+    Demo accounts are checked first so they work instantly regardless of
+    Supabase configuration (no email confirmation needed, no network call).
+    If the email is not a demo account and Supabase is configured, falls
+    back to Supabase Auth for real user accounts.
+    """
+    # Demo accounts always work — no OTP, no email confirmation, no network.
+    demo = _demo_login(email, password)
+    if demo[0] is None:  # no error = success
+        return demo
+
+    # Not a demo account — try Supabase if configured.
     if is_supabase_configured():
         return _supabase_login(email, password)
-    return _demo_login(email, password)
+
+    return "Invalid email or password.", None
 
 
 def get_current_user(session_user_id: Optional[str] = None) -> Optional[dict]:
-    """Get current user info. In demo mode pass session_user_id from streamlit session state."""
+    """Get current user info. In demo mode pass session_user_id from streamlit session state.
+
+    Demo users are checked first so they work even when Supabase is configured.
+    Falls back to Supabase Auth for real user accounts.
+    """
+    # Check demo users first (works without network, no email confirmation).
+    if session_user_id:
+        demo_user = _demo_get_user(session_user_id)
+        if demo_user:
+            return demo_user
+
+    # Not a demo user — try Supabase if configured.
     if is_supabase_configured():
         return _supabase_get_user()
-    if session_user_id:
-        return _demo_get_user(session_user_id)
+
     return None

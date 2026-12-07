@@ -130,9 +130,62 @@ def get_all_messages_for_staff(active_only: bool = True) -> list[dict]:
 
 
 def get_messages_for_patient(user_id: str) -> list[dict]:
-    """Return all messages for a single patient (for their history), including resolved."""
-    all_msgs = get_all_messages_for_staff(active_only=False)
-    return [m for m in all_msgs if m.get("user_id") == user_id]
+    """Return all messages for a single patient (for their history), including resolved.
+
+    Queries only this user's messages directly via Supabase (RLS-restricted).
+    No cross-user data is ever loaded into memory.
+    """
+    sb = get_supabase_client()
+    if sb:
+        try:
+            r = (
+                sb.table("messages")
+                .select("id, user_id, patient_id, full_name, email, content, triage_result, created_at")
+                .eq("user_id", user_id)
+                .order("created_at", desc=True)
+                .execute()
+            )
+            return list(r.data or [])
+        except Exception:
+            pass
+
+    # Demo fallback
+    return [m for m in _demo_messages if m.get("user_id") == user_id]
+
+
+def get_user_message_count_today(user_id: str) -> int:
+    """
+    Count messages sent by a user today (UTC midnight to midnight).
+    Used for daily rate limiting on the public demo.
+    """
+    from datetime import datetime, timezone
+
+    today_start = datetime.now(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    ).isoformat()
+
+    sb = get_supabase_client()
+    if sb:
+        try:
+            r = (
+                sb.table("messages")
+                .select("id", count="exact")
+                .eq("user_id", user_id)
+                .gte("created_at", today_start)
+                .execute()
+            )
+            return r.count or 0
+        except Exception:
+            pass
+
+    # Demo fallback
+    today = datetime.now(timezone.utc).date()
+    return sum(
+        1
+        for m in _demo_messages
+        if m.get("user_id") == user_id
+        and datetime.fromisoformat(m.get("created_at", "")).date() == today
+    )
 
 
 def update_message_triage_result(message_id: str, triage_result: dict) -> bool:
