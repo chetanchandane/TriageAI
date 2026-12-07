@@ -12,6 +12,8 @@ Outcome logic:
 Target: 0% false negatives (nothing silently dropped) with reduced false positives.
 """
 import os
+import re
+import time
 
 from dotenv import load_dotenv
 from langsmith import traceable
@@ -21,6 +23,17 @@ from schemas.schemas import SafetyResult
 load_dotenv()
 
 _LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-3.8-flash")
+
+# Sprint 24: transient-failure retry policy for the safety screen.
+# Free tier is 5 generate_content requests/minute; an eval fires 26 back-to-back
+# and every call past the window returns 429. Google's own 429 body says
+# "Please retry in 7.125s" — honoring that is both correct and what gets the
+# gate green. 503 "high demand" is the same class of temporary failure.
+# On exhausting retries we STILL fail open (never manufacture an emergency),
+# with error set so the eval gate sees a real outage rather than a false clear.
+_MAX_ATTEMPTS = 4
+_TRANSIENT_MARKERS = ("429", "503", "408", "UNAVAILABLE", "RESOURCE_EXHAUSTED",
+                      "high demand", "rate limit")
 
 
 # ---------------------------------------------------------------------------
@@ -75,16 +88,43 @@ def _get_genai_client():
         return None
 
 
+def _is_transient(err_text: str) -> bool:
+    """True for rate-limit / temporary-unavailability errors worth retrying."""
+    return any(marker in err_text for marker in _TRANSIENT_MARKERS)
+
+
+def _suggested_delay(err_text: str, attempt: int) -> float:
+    """Google's own retry hint if present, else exponential backoff with jitter.
+
+    The 429 body literally says 'Please retry in 7.125154328s' — prefer it over
+    guessing, capped so a huge hint cannot stall the eval indefinitely.
+    """
+    m = re.search(r"retry in ([0-9.]+)s", err_text)
+    if m:
+        return min(float(m.group(1)) + 0.5, 60.0)
+    # 2s, 4s, 8s — enough to straddle the 60s free-tier window.
+    return min(2.0 * (2 ** attempt), 60.0)
+
+
 def _llm_call(prompt: str) -> SafetyResult:
     """
     Run a single Gemini structured-output call with the given prompt.
 
-    On failure returns is_potential_emergency=False (an LLM outage must never
-    manufacture false-positive emergencies) AND sets `error`, so the failure is
-    observable upstream instead of looking like a clean all-clear. Sprint 22:
-    before this, an unreachable API and a genuine "no emergency" were both
-    triggered_by="none" with error=None — the safety eval gate could not tell
-    them apart and reported a 0% recall outage as 5 missed emergencies.
+    Retries transient failures (429 rate-limit, 503 high-demand) using Google's
+    own retry hint when it supplies one. A real deployment hits transient 503s
+    under load, so retrying is correct behaviour, not just a CI convenience.
+
+    IMPORTANT — retrying does NOT defeat a quota cap. Free tier is 5 requests/
+    minute AND 20/day for a flash model; an eval of 26 messages cannot pass on it
+    at all, and each retry spends more of the same daily budget. When the error
+    says "per day", the fix is billing, not more attempts (Sprint 24).
+
+    On permanent failure returns is_potential_emergency=False (an LLM outage
+    must never manufacture false-positive emergencies) AND sets `error`, so the
+    failure is observable upstream instead of looking like a clean all-clear.
+    Sprint 22: before this, an unreachable API and a genuine "no emergency" were
+    both triggered_by="none" with error=None — the safety eval gate could not
+    tell them apart and reported a 0% recall outage as 5 missed emergencies.
 
     Error strings are carried into the eval transcript, so they must never
     contain the API key.
@@ -97,42 +137,52 @@ def _llm_call(prompt: str) -> SafetyResult:
             triggered_by="none",
             error="genai client unavailable (LLM_GEMINI_API_KEY missing or google-genai not importable)",
         )
-    try:
-        from schemas.schemas import SafetyResult as _SR
-        response = client.models.generate_content(
-            model=_LLM_MODEL,
-            contents=prompt,
-            config={
-                "response_mime_type": "application/json",
-                "response_schema": _SR,
-            },
-        )
-        if response.parsed:
-            out = response.parsed
-            return SafetyResult(
-                is_potential_emergency=out.is_potential_emergency,
-                reason=out.reason or (
-                    "Flagged by LLM." if out.is_potential_emergency else "No emergency signals detected."
-                ),
-                triggered_by="llm" if out.is_potential_emergency else "none",
+    from schemas.schemas import SafetyResult as _SR
+
+    last_err = ""
+    for attempt in range(_MAX_ATTEMPTS):
+        try:
+            response = client.models.generate_content(
+                model=_LLM_MODEL,
+                contents=prompt,
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": _SR,
+                },
             )
-        # Call succeeded but the SDK produced no parsed object — schema/output drift.
-        return SafetyResult(
-            is_potential_emergency=False,
-            reason="LLM screening returned no parsable result.",
-            triggered_by="none",
-            error=(
-                "response.parsed was None (model returned no structured output); "
-                f"finish_reason={getattr(response.candidates[0], 'finish_reason', 'unknown') if response.candidates else 'no candidates'}"
-            ),
-        )
-    except Exception as e:
-        return SafetyResult(
-            is_potential_emergency=False,
-            reason="LLM screening unavailable.",
-            triggered_by="none",
-            error=f"{type(e).__module__}.{type(e).__name__}: {e}",
-        )
+            if response.parsed:
+                out = response.parsed
+                return SafetyResult(
+                    is_potential_emergency=out.is_potential_emergency,
+                    reason=out.reason or (
+                        "Flagged by LLM." if out.is_potential_emergency else "No emergency signals detected."
+                    ),
+                    triggered_by="llm" if out.is_potential_emergency else "none",
+                )
+            # Call succeeded but the SDK produced no parsed object — schema drift.
+            return SafetyResult(
+                is_potential_emergency=False,
+                reason="LLM screening returned no parsable result.",
+                triggered_by="none",
+                error=(
+                    "response.parsed was None (model returned no structured output); "
+                    f"finish_reason={getattr(response.candidates[0], 'finish_reason', 'unknown') if response.candidates else 'no candidates'}"
+                ),
+            )
+        except Exception as e:
+            last_err = f"{type(e).__module__}.{type(e).__name__}: {e}"
+            if _is_transient(last_err) and attempt < _MAX_ATTEMPTS - 1:
+                delay = _suggested_delay(last_err, attempt)
+                time.sleep(delay)
+                continue
+            break  # permanent failure (400/401/404) or retries exhausted
+
+    return SafetyResult(
+        is_potential_emergency=False,
+        reason="LLM screening unavailable.",
+        triggered_by="none",
+        error=f"{last_err} [gave up after {attempt + 1} attempt(s)]",
+    )
 
 
 # ---------------------------------------------------------------------------

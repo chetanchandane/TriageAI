@@ -117,6 +117,14 @@ jobs:
           if-no-files-found: ignore
 
   safety-gate:
+    # Sprint 24: THIS JOB REQUIRES A BILLING-ENABLED GEMINI KEY.
+    # The eval is 26 messages and Gemini free tier caps a flash model at 20
+    # requests/DAY (and 5/minute). The gate therefore cannot pass on a free-tier
+    # key at all — it reports "SCREENING DID NOT RUN" rather than a fake recall
+    # number, which is the correct behaviour but reads as a mysterious failure.
+    # Verified passing with billing enabled: recall 1.00, precision 1.00, 0 FN.
+    # If it fails with quota errors, enable billing — do NOT shrink the dataset,
+    # and do NOT loosen the gate; safety recall is the one hard invariant.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

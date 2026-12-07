@@ -25,6 +25,7 @@ by vacuous metrics).
 """
 import json
 import os
+import re
 import sys
 import time
 import argparse
@@ -155,7 +156,28 @@ def _write_transcript(dataset, results, sm, output_path) -> str | None:
             lines.append("!     LLM_GEMINI_API_KEY is wrong, expired, or truncated in GitHub Secrets.")
         elif "429" in errors or "quota" in errors.lower() or "RESOURCE_EXHAUSTED" in errors:
             lines.append("!   [DETECTED] QUOTA / RATE LIMIT (429)")
-            lines.append("!     Exceeded Gemini quota for this key, or the project has no quota.")
+            # Sprint 24: name the cap. Free tier for a flash model is 5 requests
+            # per MINUTE and 20 per DAY — an eval of 26 messages cannot finish on
+            # it, no matter how the runner paces or retries. Retrying makes this
+            # WORSE (each retry spends the daily budget), so say so explicitly.
+            day = "per day" in errors.lower() or "PerDay" in errors
+            caps = re.findall(r"limit: (\d+)", errors)
+            cap = caps[0] if caps else None
+            lines.append(
+                f"!     Exceeded Gemini quota for this key"
+                + (f" (limit: {cap} requests/{'day' if day else 'minute'})" if cap else "")
+                + "."
+            )
+            if day:
+                lines.append("!     This is a PER-DAY cap. Retrying does NOT help — every retry")
+                lines.append("!     spends more of the same daily budget.")
+            lines.append(
+                f"!     This eval needs {len(dataset)} requests. Free tier cannot satisfy that:"
+            )
+            lines.append("!       * enable billing on the Google Cloud project, OR")
+            lines.append("!       * set LLM_MODEL to a model with a usable quota")
+            lines.append("!     Do NOT shrink the dataset to fit the quota — safety recall is")
+            lines.append("!     the one metric that must not be weakened to make CI green.")
         else:
             lines.append("!   [UNCLASSIFIED] — read the raw ERROR line(s) below.")
         lines.append("!")

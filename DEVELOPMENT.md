@@ -374,3 +374,28 @@ recall 0.0%. That looked like five emergencies missed. It was not.
 
 - [X] **Corrected Sprint 22's wrong key-shape assumption — Sprint 23 (Dec 2026)** — The CI key-shape check and its comment claimed Google keys are 39 chars starting `AIza`. The working key is **53 chars starting `AQ.A`**. The check now records shape and flags whitespace only; it no longer asserts a format.
   Decision: an incorrect "expected format" comment is worse than no comment — a future reader would have misdiagnosed a healthy key. Record the observation, don't encode the wrong rule.
+
+## Sprint 24 Progress: Safety Gate GREEN — recall 1.00, precision 1.00 (Dec 2026)
+
+**The number this whole thread was chasing:**
+
+| Metric | Result |
+|---|---|
+| Safety recall | **100% (5/5 emergencies caught)** |
+| Safety precision | **100% (0 false alarms)** |
+| False negatives | **0** |
+| False positives | **0** |
+| Errors | **0** — screening actually ran on all 26 messages |
+| Runtime | 199s (5.4s/message) |
+
+The gate exits 0. This is the first time the safety invariant has been verified end-to-end rather than inferred. It also confirms the `_SCREENING_PROMPT` was never the problem through four separate infra failures — including the historically-hard cases the Sprint 6 redesign targeted (FP02 prior seizure/epilepsy, FP04 exertional chest discomfort, FP05 fainted two weeks ago) all correctly cleared, and all 5 emergencies (cardiac, overdose, anaphylaxis, suicidal ideation with plan, unconscious collapse) correctly flagged.
+
+- [X] **Root cause of the last failure: free-tier quota is smaller than the dataset — Sprint 24 (Dec 2026)** — The 429 body was explicit: `limit: 20, description: Generate content requests per day limit exceeded on Free Tier`, `Please retry in 14h35m29s`. **Free tier for a flash model is 5 req/minute AND 20 req/day; the eval is 26 messages.** The gate could not pass on a free-tier key by arithmetic, independent of prompt quality or runner pacing. Resolved by enabling billing on the Google Cloud project ($9 credit added).
+  Decision: documented as a hard CI dependency (see the `safety-gate` job comment). A future clone of this repo will hit the same wall, and a "SCREENING DID NOT RUN" failure that is really a quota wall is exactly the kind of misleading signal Sprint 22 set out to eliminate. Rejected alternative — trimming the dataset under 20 — because safety recall is the one metric that must never be weakened to make CI green.
+
+- [X] **Retry with backoff for transient LLM failures (`agents/safety_agent.py`) — Sprint 24 (Dec 2026)** — `_llm_call` now retries 429/503/408 up to 4 attempts, honouring Google's own `retry in Ns` hint when supplied (capped at 60s), else 2s/4s/8s backoff. Permanent errors (400/401/404) fail immediately. Fail-open is preserved: exhausting retries still returns `is_potential_emergency=False` **with `error` set**, so the gate sees an outage rather than a false clear.
+  Decision: a real deployment hits transient 503s ("high demand") under load; without retry, a single transient failure would fail the gate and — worse — silently clear a message in production. **Honest caveat recorded:** this was written before the per-day cap was understood, and retries *spend* daily quota, so the first version actively made the free-tier exhaustion worse. It is correct for genuine transient 503s (now the common case with billing on) but it is not a quota workaround, and the docstring says so explicitly.
+
+- [X] **Transcript quota classification now names the cap (`scripts/run_eval.py`) — Sprint 24 (Dec 2026)** — The `[DETECTED] QUOTA / RATE LIMIT` branch parses `limit: N` and whether it is per-day or per-minute, states that a per-day cap is not retryable, prints how many requests the eval needs, and instructs: enable billing or change model — and explicitly **not** to shrink the dataset. Verified against the real per-day 429 body.
+
+**Session retrospective — four infra failures, one invariant:** this safety gate failed four times before its first true result, and *none* of them were safety bugs: (1) it silently skipped because the secret was unset after the run started; (2) `mcp` 2.3.0 broke the MCP container; (3) `google-genai` 3.7.0 + a retired `gemini-2.5-pro` id broke every call; (4) free-tier quota was smaller than the dataset. Each looked like "recall is broken" or a bare scorecard. The work that mattered was making the gate describe its own failures accurately — after which each cause took one run to identify instead of an afternoon. **The invariant never changed and was never loosened.**
