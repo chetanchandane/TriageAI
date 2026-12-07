@@ -7,7 +7,8 @@ generator that yields simple dicts the Streamlit chat UI can consume.
 Yields:
     {"type": "token",     "content": "..."}   — streamed text chunk
     {"type": "status",    "content": "..."}   — tool/node status update
-    {"type": "interrupt", "content": "..."}   — checklist follow-up question
+    {"type": "interrupt", "content": "..."}   — HITL write-approval interrupt
+                                                 (staff approves/edits the draft)
     {"type": "done",      "content": ""}      — stream finished normally
     {"type": "error",     "content": "..."}   — unrecoverable error
 """
@@ -25,9 +26,8 @@ _TOOL_LABELS = {
 
 _NODE_LABELS = {
     "safety": "Screening for emergencies",
+    "context_prep": "Gathering context",
     "triage_agent": "Analyzing your message",
-    "tool_node": "Gathering information",
-    "checklist_gate": "Reviewing completeness",
     "synthesis": "Preparing triage assessment",
     "draft_reply": "Drafting reply",
     "communication_node": "Preparing to send",
@@ -48,14 +48,14 @@ def _get_node_label(node_name):
 def stream_graph(app, inputs, config):
     """Sync generator wrapping ``app.stream(stream_mode='messages')``.
 
-    After the stream exhausts, checks ``app.get_state(config)`` for
-    pending interrupts (checklist gate or HITL) and yields an interrupt
-    event so the UI can prompt the patient.
+    After the stream exhausts, checks ``app.get_state(config)`` for a
+    pending HITL write interrupt (communication_node) and yields an
+    interrupt event so the UI can prompt for staff approval.
 
     The triage_agent node's text output is suppressed because it contains
-    internal JSON assessments (intent, urgency, checklist, etc.) meant for
-    the synthesis node — not for the patient.  Patient-facing content comes
-    from checklist interrupts and the final triage summary rendered by the UI.
+    internal JSON assessments (intent, urgency, etc.) meant for the
+    synthesis node — not for the patient. Patient-facing content comes
+    from the final triage summary rendered by the UI.
     """
     # Nodes whose AI text tokens are internal and should NOT be shown to the patient.
     _INTERNAL_NODES = {"triage_agent", "synthesis", "draft_reply"}

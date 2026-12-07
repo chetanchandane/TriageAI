@@ -272,3 +272,22 @@ It tracks *why* you made certain decisions—this is what professors love to see
 - [X] **Revised AWS architecture (`DEPLOYMENT_PLAN.md`) — Sprint 19 (Dec 2026)** — App Runner sized at 1 vCPU / 1 GB (~$3.50/month), ECS Fargate Spot at 0.25 vCPU / 0.5 GB, keep-warm cron added to architecture diagram. Total AWS: ~$5–9/month; total with Gemini API: ~$8–20 depending on message volume. Added section 2.4 documenting Supabase cold start behavior and fallback. Decision: right-sized for portfolio traffic; Lambda rejected because Streamlit doesn't run natively on it and would add cold start latency that defeats the single-shot fast path.
 
 - [X] **Tests (19/19 passing)** — `tests/test_tools.py` still all pass after Supabase fallback integration.
+
+## Sprint 20 Progress: Post-Restructure CI Fixes + Dead-Code Removal (Dec 2026)
+
+- [X] **Single-shot MCP path (`graph/workflow.py:build_graph_async`) — Sprint 20 (Dec 2026)** — `build_graph_async` no longer builds a tool-bound triage node (`_make_triage_agent_node`); both MCP and local paths use the same single-shot `triage_agent_node`. The function still runs MCP discovery (connectivity gate for stdio/streamable-http wiring) but no longer merges discovered tools into the graph.
+  Decision: RESTRUCTURE.md Phase 1 (Dec 2026) puts all classification in one structured call with context pre-fetched by `context_prep_node`. Binding MCP tools to the model re-introduces the tool loop the restructure removed. Rejected alternative: keep a tool-calling fallback node — it was unreachable after the restructure and drifted out of sync (the CI F821 came from exactly that drift).
+
+- [X] **Pin `mcp<2` (`requirements/mcp.txt`, `requirements/app.txt`) — Sprint 20 (Dec 2026)** — Both requirement files now pin `mcp>=1.9.0,<2`.
+  Decision: CI resolved `mcp==2.3.0` (unpinned range), which renamed `FastMCP` → `MCPServer`; `mcp_tools/mcp_server.py` imports `mcp.server.fastmcp.FastMCP`, so the MCP container died at import (`ModuleNotFoundError`) and `/health` never came up. Local venv had 1.26.0, masking the break. `app.txt` needed the same pin: the app image runs the same module as a stdio subprocess, and `build-app` only builds — never runs — the image, so this failure would have surfaced only at runtime. Verified: with the pin, resolved set is `mcp==1.30.0`; server boots and `/health` returns 200 with 401 enforced on `/mcp`.
+
+- [X] **Diagnosable MCP smoke test (`.github/workflows/ci.yml`, `deploy.yml`) — Sprint 20 (Dec 2026)** — Dropped `--rm` from `docker run` in both smoke tests; added explicit `docker rm` on success.
+  Decision: with `--rm`, a crashed container is deleted on exit, so the failure branch's `docker logs mcp` printed "No such container: mcp" instead of the traceback — that's why the mcp 2.x break showed up as a silent 60s timeout in CI.
+
+- [X] **Dead-code removal: tool loop + checklist gate (`graph/workflow.py`, `graph/nodes.py`, `graph/state.py`, `app/streaming.py`) — Sprint 20 (Dec 2026)** —
+  - Removed `tool_node` (ToolNode), `_should_continue`, the `triage_agent ⇄ tool_node` cycle; `triage_agent → synthesis` is now an unconditional edge.
+  - Removed `_build_triage_model`, `_make_triage_agent_node`, `_triage_agent_node_impl_tools` (the tool-bound triage path) and the `_make_sync_mcp_tool`/`_run_coro_sync`/`_get_bg_loop` sync bridge that existed only to wrap async MCP tools for ToolNode.
+  - Removed `checklist_gate_node` (registered with zero edges — unreachable since Phase 1) and the `is_complete` / `tool_calls_made` state fields nothing wrote.
+  - `_compile_graph()` takes no args now; streaming `_NODE_LABELS` lost the two dead entries and gained `context_prep`.
+  Decision: every deleted symbol had no remaining caller (verified by repo-wide grep). MCP tools are now invoked strictly in-process by `context_prep_node` and the write nodes — discovered MCP tools serve as a connectivity gate, not a binding source. Rejected alternative: keep `impl_tools` "as fallback" — unreachable code that silently rotted once is how the F821 happened; a regression test (`test_graph_has_no_dead_nodes`) now pins the node set.
+  - Tests: 17/17 passing (19 → 17: two checklist-gate tests deleted, one dead-node regression test added).

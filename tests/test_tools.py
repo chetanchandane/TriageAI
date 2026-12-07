@@ -207,34 +207,13 @@ def test_tool_lists_exported():
 # ---------------------------------------------------------------------------
 
 def test_state_has_multimodal_fields():
-    """TriageWorkflowState should have file_uri, file_mime_type, file_name, is_complete."""
+    """TriageWorkflowState should have the multimodal attachment fields."""
     from graph.state import TriageWorkflowState
     hints = TriageWorkflowState.__annotations__
-    for field in ("file_uri", "file_mime_type", "file_name", "is_complete"):
+    for field in ("file_uri", "file_mime_type", "file_name"):
         assert field in hints, f"Missing field '{field}' in TriageWorkflowState"
-    print(f"  [PASS] State has multimodal + interrupt fields: {list(hints.keys())}")
-
-
-def test_checklist_gate_passthrough():
-    """When is_complete=True, checklist_gate_node should return empty dict (no-op)."""
-    from graph.nodes import checklist_gate_node
-    result = checklist_gate_node({"is_complete": True, "messages": []})
-    assert result == {}, f"Expected empty dict, got {result}"
-    print(f"  [PASS] checklist_gate_node passes through when is_complete=True")
-
-
-def test_checklist_gate_empty_checklist():
-    """When checklist is empty, checklist_gate_node should set is_complete=True."""
-    from langchain_core.messages import AIMessage
-    from graph.nodes import checklist_gate_node
-    # Simulate state with an AI message that has no checklist
-    state = {
-        "is_complete": False,
-        "messages": [AIMessage(content='```json\n{"intent":"Test","checklist":[]}\n```')],
-    }
-    result = checklist_gate_node(state)
-    assert result.get("is_complete") is True, f"Expected is_complete=True, got {result}"
-    print(f"  [PASS] checklist_gate_node sets is_complete=True for empty checklist")
+    assert "is_complete" not in hints, "is_complete must be gone with the checklist gate"
+    print(f"  [PASS] State has multimodal fields: {list(hints.keys())}")
 
 
 def test_streaming_bridge_import():
@@ -244,12 +223,18 @@ def test_streaming_bridge_import():
     print(f"  [PASS] app.streaming.stream_graph is importable and callable")
 
 
-def test_graph_has_checklist_gate():
-    """Compiled graph should include the checklist_gate node."""
+def test_graph_has_no_dead_nodes():
+    """Regression: tool_node and checklist_gate must stay OUT of the graph."""
     from graph.workflow import _build_graph_local_only
     compiled = _build_graph_local_only()
     assert compiled is not None, "Graph compilation returned None"
-    print(f"  [PASS] Graph with checklist_gate compiles successfully")
+    nodes = set(compiled.get_graph().nodes)
+    for dead in ("tool_node", "checklist_gate"):
+        assert dead not in nodes, f"Dead node '{dead}' reappeared in the graph"
+    for live in ("safety", "context_prep", "triage_agent", "synthesis",
+                 "draft_reply", "communication_node", "auto_communicate"):
+        assert live in nodes, f"Expected node '{live}' missing from the graph"
+    print(f"  [PASS] Graph nodes clean: {sorted(nodes)}")
 
 
 def test_workflow_stream_entry_points():
@@ -282,10 +267,8 @@ ALL_TESTS = [
     test_tool_lists_exported,
     # Sprint 5 tests
     test_state_has_multimodal_fields,
-    test_checklist_gate_passthrough,
-    test_checklist_gate_empty_checklist,
     test_streaming_bridge_import,
-    test_graph_has_checklist_gate,
+    test_graph_has_no_dead_nodes,
     test_workflow_stream_entry_points,
 ]
 

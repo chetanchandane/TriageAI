@@ -3,7 +3,12 @@
 # resend / google-genai / langgraph are NOT needed here — the tool server
 # exposes db + RAG lookups only; email and LLM calls live in the app.
 -r base.txt
-mcp>=1.9.0
+# Pin <2: mcp 2.x renamed FastMCP -> MCPServer and changed the transport APIs.
+# mcp_server.py imports `mcp.server.fastmcp.FastMCP`, so an unpinned install
+# resolves to 2.x and the container dies at import — verified in CI where
+# mcp==2.3.0 broke `docker run` with ModuleNotFoundError. Revisit deliberately
+# against the v2 migration guide, not by accident.
+mcp>=1.9.0,<2
 uvicorn>=0.30.0
 starlette>=0.37.0
 chromadb>=0.4.0

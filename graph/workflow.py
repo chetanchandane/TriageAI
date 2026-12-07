@@ -8,11 +8,13 @@ Graph flow (Phase 1 + 2):
                                              | → communication_node (INTERRUPTED) → END]
 
 Phase 1 changes:
-  - Removed multi-turn checklist loop (checklist_gate_node no longer interrupts patient)
+  - Removed the multi-turn checklist loop entirely (checklist_gate is gone;
+    the agent flags missing info via needs_clarification/suggested_question)
   - Added context_prep_node: pre-fetches patient history + policy in one node
     (parallel fan-out replacement, sequential within one node)
   - triage_agent_node now does a single structured LLM call (google.genai response_schema)
-  - No tool_node in the fast path
+  - No tool_node in the graph at all — MCP tools are invoked in-process by
+    context_prep_node and the write nodes, never bound to the model
 
 Phase 2 changes:
   - HITL only for WRITE operations: communication_node (send email) is interrupted
@@ -42,7 +44,7 @@ except ValueError as e:
     else:
         raise
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import HumanMessage
 
 from graph.state import TriageWorkflowState
 from langgraph.types import Command
@@ -54,8 +56,6 @@ from graph.nodes import (
     synthesis_node,
     draft_reply_node,
     communication_node,
-    checklist_gate_node,
-    LOCAL_TOOLS,
     TRIAGE_TOOLS,
 )
 
@@ -173,39 +173,26 @@ async def _init_mcp_tools() -> list:
     return _mcp_tools
 
 
-# ---------------------------------------------------------------------------
-# Sync bridge for async-only MCP tools (fallback path only)
-# ---------------------------------------------------------------------------
+async def build_graph_async():
+    """Build graph after discovering MCP tools (connectivity gate).
 
-_bg_loop: Any = None
-
-
-def _get_bg_loop():
-    global _bg_loop
-    if _bg_loop is None:
-        import threading
-        _bg_loop = asyncio.new_event_loop()
-        threading.Thread(target=_bg_loop.run_forever, daemon=True).start()
-    return _bg_loop
-
-
-def _run_coro_sync(coro):
-    return asyncio.run_coroutine_threadsafe(coro, _get_bg_loop()).result()
+    Phase 1 (single-shot): MCP discovery still runs — it validates that the
+    MCP server (stdio locally, streamable-http in ECS) is reachable before the
+    graph is considered healthy, and it's the documented deployment wiring.
+    But discovered tools are NOT bound to the triage model: there is no tool
+    loop on the classification path (RESTRUCTURE.md Decision 1.2). Tools are
+    invoked in-process by context_prep_node and the write nodes instead.
+    """
+    mcp_tools = await _init_mcp_tools()
+    print(f"[TriageAI] MCP path active — discovered {len(mcp_tools)} tools: "
+          f"{[t.name for t in mcp_tools]}")
+    return _compile_graph()
 
 
-def _make_sync_mcp_tool(async_tool):
-    from langchain_core.tools import StructuredTool
-
-    def _sync_call(**kwargs):
-        return _run_coro_sync(async_tool.ainvoke(kwargs))
-
-    return StructuredTool(
-        name=async_tool.name,
-        description=async_tool.description,
-        args_schema=async_tool.args_schema,
-        func=_sync_call,
-        coroutine=async_tool.coroutine,
-    )
+def _build_graph_local_only():
+    """Build graph using only local TRIAGE_TOOLS (MCP unavailable fallback)."""
+    print(f"[TriageAI] Local-only path active — tools: {[t.name for t in TRIAGE_TOOLS]}")
+    return _compile_graph()
 
 
 _CHECKPOINT_DB = os.path.join(
@@ -215,20 +202,24 @@ _CHECKPOINT_DB = os.path.join(
 )
 
 
-def _compile_graph(all_tools, triage_node_fn):
-    """Shared graph compilation logic."""
+def _compile_graph():
+    """Shared graph compilation logic.
+
+    Single-shot graph (Phase 1): safety → context_prep → triage_agent →
+    synthesis → draft_reply → [LOW? auto_communicate : communication_node].
+    No tool_node — classification is one structured call, and context_prep
+    pre-fetches history/policy in-process. Unreachable nodes (checklist_gate)
+    are gone; every registered node has a path from START.
+    """
     global _checkpointer
     from langgraph.graph import StateGraph, END
-    from langgraph.prebuilt import ToolNode
 
     graph = StateGraph(TriageWorkflowState)
 
     # --- Add nodes ---
     graph.add_node("safety", safety_node)
     graph.add_node("context_prep", context_prep_node)
-    graph.add_node("triage_agent", triage_node_fn)
-    graph.add_node("tool_node", ToolNode(all_tools))
-    graph.add_node("checklist_gate", checklist_gate_node)
+    graph.add_node("triage_agent", triage_agent_node)
     graph.add_node("synthesis", synthesis_node)
     graph.add_node("draft_reply", draft_reply_node)
     graph.add_node("communication_node", communication_node)
@@ -244,12 +235,9 @@ def _compile_graph(all_tools, triage_node_fn):
         {"synthesis": "synthesis", "context_prep": "context_prep"},
     )
     graph.add_edge("context_prep", "triage_agent")
-    graph.add_conditional_edges(
-        "triage_agent",
-        _should_continue,
-        {"tool_node": "tool_node", "synthesis": "synthesis"},
-    )
-    graph.add_edge("tool_node", "triage_agent")
+    # Single-shot: triage_agent returns a structured TriageResult (never tool
+    # calls), so the edge is unconditional.
+    graph.add_edge("triage_agent", "synthesis")
     graph.add_edge("synthesis", "draft_reply")
     graph.add_conditional_edges(
         "draft_reply",
@@ -298,39 +286,6 @@ def _compile_graph(all_tools, triage_node_fn):
         checkpointer=_checkpointer,
         interrupt_before=["communication_node"],
     )
-
-
-def _should_continue(state: TriageWorkflowState) -> str:
-    """After the triage agent responds, check if it wants to call tools or is done.
-    - If the last message has tool_calls → route to tool_node.
-    - Otherwise → route to synthesis_node."""
-    messages = state.get("messages") or []
-    if not messages:
-        return "synthesis"
-
-    last_message = messages[-1]
-    if isinstance(last_message, AIMessage) and getattr(last_message, "tool_calls", None):
-        return "tool_node"
-
-    return "synthesis"
-
-
-async def build_graph_async():
-    """Build graph with MCP-discovered tools merged with LOCAL_TOOLS."""
-    mcp_tools = [_make_sync_mcp_tool(t) for t in await _init_mcp_tools()]
-    mcp_tool_names = {t.name for t in mcp_tools}
-    local_tools = [t for t in LOCAL_TOOLS if t.name not in mcp_tool_names]
-    all_tools = local_tools + list(mcp_tools)
-    tool_names = [t.name for t in all_tools]
-    print(f"[TriageAI] MCP path active — tools: {tool_names}")
-    triage_node = _make_triage_agent_node(all_tools)
-    return _compile_graph(all_tools, triage_node)
-
-
-def _build_graph_local_only():
-    """Build graph using only local TRIAGE_TOOLS (MCP unavailable fallback)."""
-    print(f"[TriageAI] Local-only path active — tools: {[t.name for t in TRIAGE_TOOLS]}")
-    return _compile_graph(TRIAGE_TOOLS, triage_agent_node)
 
 
 def build_graph():

@@ -61,7 +61,11 @@ jobs:
         run: docker build -t triageai-mcp:ci -f Dockerfile.mcp .
       - name: Smoke test — /health and bearer auth
         run: |
-          docker run -d --rm -p 8000:8000 -e MCP_AUTH_TOKEN=ci-token --name mcp triageai-mcp:ci
+          # NOTE: no --rm — if the container exits, `docker logs mcp` must still
+          # have something to print. With --rm Docker deletes the container on
+          # exit and the failure branch reports "No such container" instead of
+          # the actual traceback.
+          docker run -d -p 8000:8000 -e MCP_AUTH_TOKEN=ci-token --name mcp triageai-mcp:ci
           # wait for the server
           ok=0
           for i in $(seq 1 30); do
@@ -77,6 +81,7 @@ jobs:
           if [ "$code" != "401" ]; then echo "::error::expected 401 without token, got $code"; docker logs mcp; exit 1; fi
           echo "MCP smoke test passed (health OK, auth enforced)"
           docker stop mcp
+          docker rm mcp
 
   retrieval-eval:
     # RAG v2 (Sprint 11): keyless — local embedder + BM25, zero LLM calls.

@@ -12,6 +12,13 @@ psycopg[binary]>=3.1.0
 langchain-google-genai>=2.0.0
 chromadb>=0.4.0
 chroma-mcp-server>=0.2.0
+# Pin <2: the app image runs `python -m mcp_tools.mcp_server` as a stdio
+# subprocess (deploy/docker-entrypoint.sh + mcp_config.json), and that module
+# imports `mcp.server.fastmcp.FastMCP`, which mcp 2.x renamed to MCPServer.
+# Unpinned, this resolves to 2.x transitively via chroma-mcp-server /
+# langchain-mcp-adapters. build-app in CI only *builds* the image, so this
+# failure would stay invisible until runtime.
+mcp>=1.9.0,<2
 # Sprint 11 (RAG v2): BM25 leg of hybrid retrieval (fail-open if missing)
 rank-bm25>=0.2.2
 langchain-mcp-adapters>=0.1.0

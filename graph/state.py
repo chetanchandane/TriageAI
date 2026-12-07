@@ -49,9 +49,6 @@ class TriageWorkflowState(TypedDict, total=False):
     # Phase 2: write-only HITL — True when the next action is a write (email, ER, dismiss)
     pending_write: Optional[str]  # "send_email" | "route_er" | "dismiss" | None
 
-    # --- Tool call metrics (Phase 3) ---
-    tool_calls_made: Optional[List[dict]]  # [{"tool", "args", "success", "latency_ms", "error"}]
-
     # --- External dependency availability (Phase 7) ---
     supabase_available: bool    # True when Supabase is reachable for history/messages
 
@@ -59,9 +56,6 @@ class TriageWorkflowState(TypedDict, total=False):
     file_uri: Optional[str]         # base64 data URI e.g. "data:image/jpeg;base64,..."
     file_mime_type: Optional[str]   # "image/jpeg", "image/png", "application/pdf"
     file_name: Optional[str]        # original filename for display
-
-    # --- Conversational interrupt control (Sprint 5) ---
-    is_complete: bool               # True when all checklist items are satisfied
 
 
 # ---------------------------------------------------------------------------

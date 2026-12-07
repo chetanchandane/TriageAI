@@ -1,20 +1,24 @@
 """
 Graph node functions for the TriageAI LangGraph agentic workflow.
 
-Nodes:
-  safety_node        – Rule-based + LLM emergency screen (gatekeeper).
-  triage_agent_node  – Gemini with bound MCP tools; reasons and calls tools.
-  synthesis_node     – Extracts final TriageResult from the conversation context.
+Nodes (single-shot, Phase 1):
+  safety_node        – LLM emergency screen (gatekeeper).
+  context_prep_node  – in-process pre-fetch of patient history + clinic policy.
+  triage_agent_node  – one structured Gemini call (google.genai response_schema);
+                       no tool binding, no tool loop.
+  synthesis_node     – merges safety flags into the TriageResult.
 
 Tool wrappers:
-  LangChain @tool wrappers around the MCP functions so ToolNode can route calls.
+  LangChain @tool wrappers kept as the local tool surface (LOCAL_TOOLS /
+  TRIAGE_TOOLS). Nothing binds them to the model anymore — context_prep_node
+  and the write nodes call the mcp_tools.* functions directly.
 """
 import json
 import os
 from typing import Any
 
 from dotenv import load_dotenv
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
 
@@ -272,29 +276,8 @@ def safety_node(state: TriageWorkflowState) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Node: Triage Agent (Reasoning + Tool Calling)
+# Node: Triage Agent (Single-Shot Classification)
 # ---------------------------------------------------------------------------
-
-def _build_triage_model(tools=None):
-    """Build Gemini model with tools bound for agentic reasoning (fallback path).
-
-    Args:
-        tools: list of LangChain tools to bind. Defaults to TRIAGE_TOOLS (local
-               fallback list) when None, but callers can pass MCP-discovered tools.
-
-    Note: The fast single-shot path (triage_agent_node) does NOT use this model.
-    It uses google.genai with response_schema directly for a single structured call.
-    This fallback is retained for the MCP tool-calling path.
-    """
-    if tools is None:
-        tools = TRIAGE_TOOLS
-    api_key = os.environ.get("LLM_GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    llm = ChatGoogleGenerativeAI(
-        model=_LLM_MODEL,
-        google_api_key=api_key,
-    )
-    return llm.bind_tools(tools)
-
 
 def _triage_agent_single_shot(state: TriageWorkflowState) -> dict[str, Any]:
     """
@@ -399,76 +382,6 @@ def triage_agent_node(state: TriageWorkflowState) -> dict[str, Any]:
     no multi-turn conversation.
     """
     return _triage_agent_single_shot(state)
-
-
-def _make_triage_agent_node(tools):
-    """Closure factory: returns a triage_agent_node bound to a specific tool list.
-
-    Used by the graph builder for the MCP tool-calling fallback path.
-    """
-    def _node(state: TriageWorkflowState) -> dict[str, Any]:
-        return _triage_agent_node_impl_tools(state, tools=tools)
-    return _node
-
-
-def _triage_agent_node_impl_tools(state: TriageWorkflowState, tools=None) -> dict[str, Any]:
-    """
-    Fallback triage agent using LangChain tool binding (MCP path).
-
-    Retained for when MCP tools must be discovered dynamically. Not used by
-    the fast single-shot path.
-    """
-    model = _build_triage_model(tools)
-
-    messages = list(state.get("messages") or [])
-
-    if not messages or (len(messages) == 1 and isinstance(messages[0], HumanMessage)):
-        patient_id = state.get("patient_id", "UNKNOWN")
-        msg = state.get("message", "")
-        safety = state.get("safety_result") or {}
-
-        # Phase 4: sanitize user input for prompt injection + redact PHI
-        from app.phi_redaction import redact_phi
-        safe_msg = redact_phi(msg)
-        sanitized_msg = _sanitize_user_input(safe_msg)
-
-        context_parts = [f"Patient ID: {patient_id}"]
-        if state.get("medical_history"):
-            context_parts.append(
-                f"Patient history on file: {state['medical_history']}"
-            )
-        if safety.get("is_potential_emergency"):
-            context_parts.append(
-                f"SAFETY NOTE: This message was flagged by the safety screen. "
-                f"Reason: {safety.get('reason', 'unknown')}. "
-                f"Triggered by: {safety.get('triggered_by', 'unknown')}."
-            )
-
-        system_msg = SystemMessage(content=TRIAGE_SYSTEM_PROMPT)
-
-        file_uri = state.get("file_uri")
-        file_mime = state.get("file_mime_type") or ""
-        context_text = f"{chr(10).join(context_parts)}\n\nPatient message:\n{sanitized_msg}"
-
-        if file_uri and file_mime.startswith("image/"):
-            human_content = [
-                {"type": "text", "text": context_text},
-                {"type": "image_url", "image_url": {"url": file_uri}},
-                {"type": "text", "text": "The patient attached an image. Describe what you observe and factor it into your triage assessment."},
-            ]
-            human_msg = HumanMessage(content=human_content)
-        elif file_uri and "pdf" in file_mime:
-            human_msg = HumanMessage(
-                content=f"{context_text}\n\n[Patient attached a PDF file: {state.get('file_name', 'document.pdf')}]"
-            )
-        else:
-            human_msg = HumanMessage(content=context_text)
-
-        messages = [system_msg, human_msg]
-
-    response = model.invoke(messages)
-
-    return {"messages": [response]}
 
 
 # ---------------------------------------------------------------------------
@@ -649,32 +562,8 @@ def communication_node(state: TriageWorkflowState) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Node: Checklist Gate (Sprint 5 — conversational interrupt for missing info)
+# Helper: parse structured TriageResult JSON out of free text
 # ---------------------------------------------------------------------------
-
-def checklist_gate_node(state: TriageWorkflowState) -> dict[str, Any]:
-    """
-    Phase 1: Non-blocking checklist gate.
-
-    No longer interrupts the patient. Instead, reads `needs_clarification` and
-    `suggested_question` from the triage result (set by the single-shot agent)
-    and surfaces them to the staff UI. The graph always proceeds to synthesis.
-    """
-    if state.get("is_complete"):
-        return {}
-
-    triage_result = state.get("triage_result") or {}
-    needs_clarification = triage_result.get("needs_clarification", False)
-    suggested_question = triage_result.get("suggested_question", "")
-
-    if needs_clarification and suggested_question:
-        return {
-            "is_complete": False,
-            "pending_clarification": suggested_question,
-        }
-
-    return {"is_complete": True}
-
 
 def _parse_triage_json(text: str) -> dict:
     """

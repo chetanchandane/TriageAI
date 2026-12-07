@@ -77,7 +77,9 @@ jobs:
           docker push ${{ steps.login-ecr.outputs.registry }}/triageai-mcp:${{ github.sha }}
       - name: Smoke test MCP /health
         run: |
-          docker run -d --rm -p 8000:8000 -e MCP_AUTH_TOKEN=test-token --name mcp ${{ steps.login-ecr.outputs.registry }}/triageai-mcp:${{ github.sha }}
+          # NOTE: no --rm — a crashed container must still be inspectable via
+          # `docker logs mcp` on the failure path below.
+          docker run -d -p 8000:8000 -e MCP_AUTH_TOKEN=test-token --name mcp ${{ steps.login-ecr.outputs.registry }}/triageai-mcp:${{ github.sha }}
           ok=0
           for i in $(seq 1 30); do
             if curl -fsS http://localhost:8000/health > /dev/null 2>&1; then ok=1; break; fi
@@ -85,6 +87,7 @@ jobs:
           done
           if [ "$ok" != "1" ]; then echo "MCP /health never came up"; docker logs mcp; exit 1; fi
           docker stop mcp
+          docker rm mcp
           echo "MCP smoke test passed"
 
   deploy:
