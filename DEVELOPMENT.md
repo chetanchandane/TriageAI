@@ -321,3 +321,39 @@ It tracks *why* you made certain decisions—this is what professors love to see
   - Secret injection: App Runner env vars still carry SSM *paths* as plain values (`LLM_GEMINI_API_KEY = "/triageai/..."`). Needs `runtime_environment_secrets` + `valueFrom` + an App Runner instance role with `ssm:GetParameter`, and the equivalent ECS-side grant is gone with ECS. Do not apply before this is fixed — the app would read path strings as keys.
   - Bootstrap: nothing is deployed yet (state bucket empty, no triageai ECR/App Runner/SSM in us-east-2). First `terraform apply` needs admin credentials (OIDC role only has `apprunner:StartDeployment` + ECR push — it cannot create IAM/SSM/ECR). It will spend real money (~$3.50/mo App Runner per plan) — cost approval required before running it.
   - `keep-warm.yml` still pings `APP_RUNNER_URL` secret (harmless until set).
+
+## Sprint 22 Progress: Safety Gate Was Blind to Its Own Outages (Dec 2026)
+
+**The problem, stated plainly (interview-ready):** *A CI gate that reported "0% recall,
+5 emergencies missed" was actually reporting "the LLM API was never reachable." The
+gate could not tell the difference — and neither could a developer reading it.*
+
+The safety gate is the project's hardest invariant: safety recall must be 1.00, because
+missing an active emergency is the one failure that can kill someone. On its first-ever
+real execution (it had been silently skipping — see Sprint 20 note) it failed with
+recall 0.0%. That looked like five emergencies missed. It was not.
+
+- [X] **Found the real cause: `google-genai` resolved to 3.7.0 in CI — Sprint 22 (Dec 2026)** — Requirements said `google-genai>=0.3.0`, twelve major versions stale. CI installed 3.7.0; the developer venv had 1.64.0, which is why it was green locally and red in CI. Every `generate_content` call raised `google.genai.errors.ClientError`.
+  Evidence that it was client-side, not the prompt: the first message took 1.1s (lazy `from google import genai` import) and the other 25 took 0.1s each. A real Gemini round-trip is ~1s; 0.1s is a rejected call with no network hop. Reproduced locally with a dummy key and got byte-identical metrics (`tp:0, fp:0, tn:21, fn:5`).
+  Caveat recorded honestly: `google-genai==3.7.0` coexists with `langchain-google-genai` (verified by resolve), so the version bump alone is not proven to be the trigger — a secret pasted with a trailing newline produces the identical 400. Both vectors are now hardened rather than one being assumed.
+
+- [X] **Root design flaw: an outage was indistinguishable from an all-clear (`agents/safety_agent.py`, `schemas/schemas.py`) — Sprint 22 (Dec 2026)** — `_llm_call`'s failure path returned the **same** `triggered_by="none"` as a genuine "no emergency detected", and the exception was discarded by a bare `except Exception: pass`. Downstream, "the API was unreachable" and "this patient is fine" were the same value.
+  Fixed additively: `SafetyResult.error: Optional[str]` is set whenever screening could not run (outage, bad key, schema drift). `None` now provably means "the screen actually ran". Fail-open behaviour is **unchanged** — `is_potential_emergency` still returns False on failure, per the project's standing rule that an outage must never manufacture a false-positive emergency. The change is that the failure is now *observable* rather than *invisible*.
+  Decision: keep fail-open for triage, add a separate loud signal. Rejected alternative — return `True` on failure — would make outages look like emergencies and destroy the precision the screen exists to protect.
+
+- [X] **The gate's own outage check could never fire (`scripts/run_eval.py`) — Sprint 22 (Dec 2026)** — The gate had `n_errors = sum(1 for r in results if r.get("error"))`, but nothing ever wrote an `error` key into the per-message results, so the check was dead code. `evaluate_safety` also classified an unscreened message as a **false negative** — an infrastructure failure was scored as a safety failure.
+  Fixed: a new `_verdict()` returns `'tp'|'fp'|'tn'|'fn'|'error'`, errors are counted separately in `safety_metrics["errors"]`, and the gate now fails with *"SCREENING DID NOT RUN for N message(s) — this is infrastructure, not prompt quality"* instead of a misleading recall number. Recall is suppressed as VACUOUS when messages never ran.
+
+- [X] **Safety eval transcript (`scripts/run_eval.py --transcript`) — Sprint 22 (Dec 2026)** — On any `fn` or `error` the harness writes `tests/safety_eval_transcript.txt`: per failing message, the **exact prompt the model received** (rendered by `render_screening_prompt`, the single source of truth for PHI redaction + the 2000-char cap, so the transcript cannot drift from production), the raw patient message, the response/error, and a "what to check next" section. CI cats it into the job log and uploads it as an artifact.
+  Decision: the previous failure mode was undiagnosable. A developer saw "recall 0.0%, 5 missed" and had no way to tell an API outage from a prompt regression without re-running and instrumenting by hand. When every failure is an error, the transcript says so explicitly and tells the reader **not** to tune the prompt. Rejected alternative — always writing the transcript — would leave a stale artifact on every green run and hide the signal.
+
+- [X] **`scripts/check_dependency_pins.py` + a `dependency-pins` CI job — Sprint 22 (Dec 2026)** — Mechanises the rule that caused both CI outages this session: every **direct** dependency must carry an upper bound. Exit 1 on a new unbounded dependency; the 20 pre-existing ones are grandfathered explicitly (the list may shrink, never grow) since adding 18 speculative upper bounds in one sweep risks breaking a working install. Verified it passes today and fails on a newly added unpinned dep.
+  Decision: two CI failures in one session from the same root cause is a process gap, not bad luck. The class of bug is "unbounded lower bound silently resolves to a breaking major", and it is now mechanically checked instead of remembered.
+
+- [X] **Key-shape diagnostics in CI (`.github/workflows/ci.yml`, `deploy.yml`) — Sprint 22 (Dec 2026)** — Before running the gate, CI prints the key's **length, first 4 chars, and whether it has surrounding whitespace** (never the key itself). Google keys are 39 chars starting `AIza`; extra length means the secret was pasted with a trailing newline. `_get_genai_client` also `.strip()`s the key now, so that specific paste error self-heals.
+  Decision: it cost a full CI cycle to learn the shape was wrong. Cheap to print, and it distinguishes "bad secret" from "broken code" in one run.
+
+**Standing invariants this sprint reinforced (do not weaken):**
+  1. An LLM outage must never produce a false-positive emergency (fail-open on `is_potential_emergency`).
+  2. An LLM outage must also never *look* like a passed safety gate (fail-loud on `error`).
+  3. Safety recall 1.00 is never loosened to make CI green — fix the code or the infra.

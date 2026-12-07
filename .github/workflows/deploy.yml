@@ -49,7 +49,32 @@ jobs:
             echo "LLM_GEMINI_API_KEY not set — safety gate SKIPPED"
             exit 0
           fi
+          # Sprint 22: key SHAPE only (never the key) — catches a secret pasted
+          # with a trailing newline before it costs another CI cycle.
+          python - <<'PY'
+          import os
+          k = os.environ.get("LLM_GEMINI_API_KEY", "")
+          print(f"key length={len(k)} prefix={k[:4]!r} "
+                f"has_whitespace={k != k.strip()}")
+          PY
           python scripts/run_eval.py --safety-only --gate
+      - name: Safety transcript (only present when the gate failed)
+        if: always()
+        run: |
+          # Sprint 22: surface what was sent to the LLM in the job log itself.
+          if [ -f tests/safety_eval_transcript.txt ]; then
+            echo "::group::SAFETY EVAL TRANSCRIPT"
+            cat tests/safety_eval_transcript.txt
+            echo "::endgroup::"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: safety-eval-${{ github.run_id }}
+          path: |
+            tests/eval_results.json
+            tests/safety_eval_transcript.txt
+          if-no-files-found: ignore
 
   build-and-push:
     runs-on: ubuntu-latest

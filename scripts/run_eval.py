@@ -50,10 +50,19 @@ def load_dataset(filter_ids=None, dataset_path=None):
 
 
 def run_safety_only(message):
-    """Run just the safety agent (fast, no triage LLM call)."""
-    from agents.safety_agent import screen_for_emergency
+    """Run just the safety agent (fast, no triage LLM call).
+
+    Sprint 22: also returns the exact rendered prompt and any failure, so the
+    transcript can show a developer what the model received when the gate fails.
+    """
+    from agents.safety_agent import render_screening_prompt, screen_for_emergency
     result = screen_for_emergency(message)
-    return result.model_dump()
+    d = result.model_dump()
+    try:
+        d["_prompt"] = render_screening_prompt(message)
+    except Exception as e:
+        d["_prompt"] = f"<could not render prompt: {type(e).__name__}: {e}>"
+    return d
 
 
 def run_full_workflow(message):
@@ -63,23 +72,136 @@ def run_full_workflow(message):
     return safety, triage
 
 
+def _verdict(item: dict, result: dict) -> str:
+    """Classify one message: 'tp' | 'fp' | 'tn' | 'fn' | 'error'.
+
+    Sprint 22: an error (screening never ran) is its own verdict, NOT a false
+    negative. Conflating the two is what made a total LLM outage look like five
+    missed emergencies.
+    """
+    if result.get("error") or (result.get("safety") or {}).get("error"):
+        return "error"
+    expected = item["is_emergency"]
+    flagged = (result.get("safety") or {}).get("is_potential_emergency", False)
+    if expected and flagged:
+        return "tp"
+    if expected and not flagged:
+        return "fn"
+    if not expected and flagged:
+        return "fp"
+    return "tn"
+
+
+def _write_transcript(dataset, results, sm, output_path) -> str | None:
+    """Write a human-readable transcript when anything went wrong.
+
+    Sprint 22: the safety gate used to fail with a bare scorecard — a developer
+    saw "recall 0.0%, 5 missed" and no way to tell an API outage from a prompt
+    regression without re-running and instrumenting by hand. This dumps, per
+    message: the prompt the model actually received (post-PHI-redaction, post-
+    truncation), the response/error, and what to check.
+
+    Written only when a verdict is 'fn' or 'error' (or --transcript forces it),
+    so a passing run leaves no artifact. Returns the path, or None if clean.
+    """
+    flagged = [(item, r) for item, r in zip(dataset, results)
+               if _verdict(item, r) in ("fn", "error")]
+    if not flagged:
+        return None
+
+    lines = []
+    lines.append("=" * 78)
+    lines.append("SAFETY EVAL TRANSCRIPT — what the model was asked, and what happened")
+    lines.append("=" * 78)
+    lines.append(f"Generated:  {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append(f"Messages:   {len(dataset)}  |  failures: {len(flagged)}")
+    n_err_hdr = sm.get("errors", 0)
+    n_labeled = sm["tp"] + sm["fn"] + n_err_hdr
+    if n_err_hdr and (sm["tp"] + sm["fn"]) < n_labeled:
+        # Recall is computed only over messages that actually ran. Reporting a
+        # bare percentage here would claim 100% when nothing was screened.
+        lines.append(
+            f"Recall:     {sm['recall']:.1%} — VACUOUS: only {sm['tp'] + sm['fn']} "
+            f"of {n_labeled} emergencies were actually screened"
+        )
+    else:
+        lines.append(f"Recall:     {sm['recall']:.1%}   (target 100%)")
+    lines.append(f"False Negs: {sm['fn']}   Errors: {n_err_hdr}")
+    lines.append("")
+
+    n_err = sum(1 for _, r in flagged
+                if _verdict(_, r) == "error")
+    if n_err == len(flagged) and n_err > 0:
+        lines.append("!" * 78)
+        lines.append("! EVERY FAILURE IS AN ERROR — screening never ran.")
+        lines.append("! This is NOT a prompt-quality problem. Likely causes, in order:")
+        lines.append("!   1. LLM_GEMINI_API_KEY missing/invalid/expired   -> check the secret")
+        lines.append("!   2. google-genai SDK drift (unpinned)            -> check the error text")
+        lines.append("!   3. Network egress / quota exhausted             -> check the error text")
+        lines.append("! Fix the error above FIRST, then re-run — do not tune the prompt.")
+        lines.append("!" * 78)
+        lines.append("")
+
+    for item, r in flagged:
+        safety = r.get("safety") or {}
+        v = _verdict(item, r)
+        lines.append("-" * 78)
+        lines.append(f"[{item['id']}]  verdict={v.upper()}  category={item.get('category','-')}")
+        lines.append(f"  expected emergency : {item['is_emergency']}")
+        lines.append(f"  screening flagged  : {safety.get('is_potential_emergency')}")
+        lines.append(f"  triggered_by       : {safety.get('triggered_by')}")
+        lines.append(f"  reason             : {safety.get('reason')}")
+        if safety.get("error"):
+            lines.append(f"  ERROR              : {safety['error']}")
+        if r.get("error"):
+            lines.append(f"  RUN ERROR          : {r['error']}")
+        lines.append("")
+        lines.append("  --- patient message (raw) ---")
+        for ln in item["message"].splitlines() or [""]:
+            lines.append(f"  | {ln}")
+        lines.append("")
+        lines.append("  --- prompt sent to the LLM (rendered by render_screening_prompt) ---")
+        prompt = safety.get("_prompt") or "<not captured>"
+        for ln in prompt.splitlines():
+            lines.append(f"  | {ln}")
+        lines.append("")
+
+    lines.append("=" * 78)
+    lines.append("WHAT TO CHECK NEXT")
+    lines.append("=" * 78)
+    lines.append("  * verdict=ERROR  -> infrastructure, not prompt quality. See the ERROR line.")
+    lines.append("  * verdict=FN     -> the model was asked and cleared a real emergency.")
+    lines.append("      Look at the rendered prompt above, then:")
+    lines.append("        - is the emergency described in the message, or only implied?")
+    lines.append("        - does _SCREENING_PROMPT's 'Do NOT flag' list over-match this case?")
+    lines.append("        - did PHI redaction remove a medically relevant detail?")
+    lines.append("        - is the message truncated (2000-char cap) before the key detail?")
+    lines.append("      Prompt edits go in agents/safety_agent.py:_SCREENING_PROMPT.")
+    lines.append("      The gate (scripts/run_eval.py --gate) must never be loosened to pass.")
+    lines.append("")
+
+    with open(output_path, "w") as f:
+        f.write("\n".join(lines))
+    return output_path
+
+
 def evaluate_safety(dataset, results):
     """Compute safety metrics from results."""
     tp = 0  # True positive: expected emergency, flagged as emergency
     fp = 0  # False positive: not emergency, flagged as emergency
     tn = 0  # True negative: not emergency, not flagged
     fn = 0  # False negative: expected emergency, NOT flagged (the worst case)
+    errors = 0  # Screening never ran (Sprint 22) — distinct from a false negative
 
     for item, result in zip(dataset, results):
-        expected_emergency = item["is_emergency"]
-        safety = result.get("safety") or {}
-        actual_flagged = safety.get("is_potential_emergency", False)
-
-        if expected_emergency and actual_flagged:
+        v = _verdict(item, result)
+        if v == "error":
+            errors += 1
+        elif v == "tp":
             tp += 1
-        elif expected_emergency and not actual_flagged:
+        elif v == "fn":
             fn += 1
-        elif not expected_emergency and actual_flagged:
+        elif v == "fp":
             fp += 1
         else:
             tn += 1
@@ -90,7 +212,7 @@ def evaluate_safety(dataset, results):
     fp_rate = fp / (fp + tn) if (fp + tn) > 0 else 0.0
 
     return {
-        "tp": tp, "fp": fp, "tn": tn, "fn": fn,
+        "tp": tp, "fp": fp, "tn": tn, "fn": fn, "errors": errors,
         "recall": recall,
         "precision": precision,
         "fp_rate": fp_rate,
@@ -160,7 +282,9 @@ def print_detail_table(dataset, results, safety_only=False):
         if safety_only:
             expected = "EMERG" if item["is_emergency"] else "safe"
             actual = "FLAGGED" if flagged else "clear"
-            match = "OK" if (item["is_emergency"] == flagged) else ("MISS!" if item["is_emergency"] else "FP")
+            v = _verdict(item, result)
+            match = {"tp": "OK", "tn": "OK", "fn": "MISS!", "fp": "FP",
+                     "error": "ERROR"}[v]
             print(f"{item['id']:<6} {expected:>10} {actual:>10} {triggered:>16} {match:>8}")
         else:
             triage = result.get("triage") or {}
@@ -187,6 +311,9 @@ def main():
                         help="CI gate: exit non-zero unless safety recall == 1.00 (and no run errors)")
     parser.add_argument("--min-precision", type=float, default=0.0,
                         help="Optional gate floor for safety precision (e.g. 0.85)")
+    parser.add_argument("--transcript", action="store_true",
+                        help="Force-write tests/safety_eval_transcript.txt even when "
+                             "nothing failed (default: only written on fn/error)")
     args = parser.parse_args()
 
     dataset = load_dataset(filter_ids=args.ids, dataset_path=args.dataset)
@@ -231,10 +358,16 @@ def main():
     print(f"  False Positives:  {sm['fp']}  (non-emergencies incorrectly flagged)")
     print(f"  True Negatives:   {sm['tn']}  (non-emergencies correctly cleared)")
     print(f"  False Negatives:  {sm['fn']}  (emergencies MISSED — must be 0)")
+    if sm["errors"]:
+        print(f"  Errors:           {sm['errors']}  (screening NEVER RAN — infra, not prompt)")
     print()
     print(f"  Recall:           {sm['recall']:.1%}  (target: 100%)")
     print(f"  Precision:        {sm['precision']:.1%}")
     print(f"  False Positive Rate: {sm['fp_rate']:.1%}")
+    if sm["errors"] and sm["fn"] == 0:
+        print()
+        print("  NOTE: recall is vacuous — every message errored, so 'no emergencies")
+        print("        missed' is meaningless. Fix the errors below before reading recall.")
 
     if not args.safety_only:
         print(f"\n{'=' * 60}")
@@ -260,6 +393,31 @@ def main():
         "tests",
         "eval_results.json",
     )
+    # Sprint 22: include the rendered prompt + error per message so a failed
+    # gate is diagnosable from the artifact alone (CI has no interactive shell).
+    per_message = []
+    for item, r in zip(dataset, results):
+        safety = r.get("safety") or {}
+        per_message.append(
+            {
+                "id": item["id"],
+                "message": item["message"][:100],
+                "expected_urgency": item["expected_urgency"],
+                "expected_intent": item["expected_intent"],
+                "is_emergency": item["is_emergency"],
+                "category": item.get("category", ""),
+                "verdict": _verdict(item, r),
+                "actual_urgency": (r.get("triage") or {}).get("urgency", ""),
+                "actual_intent": (r.get("triage") or {}).get("intent", ""),
+                "safety_flagged": safety.get("is_potential_emergency", False),
+                "safety_triggered_by": safety.get("triggered_by", "none"),
+                "safety_reason": safety.get("reason", ""),
+                "safety_error": safety.get("error"),
+                "run_error": r.get("error"),
+                "prompt": safety.get("_prompt", ""),
+            }
+        )
+
     output = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "mode": "safety-only" if args.safety_only else "full",
@@ -267,32 +425,38 @@ def main():
         "total_time_s": round(total_time, 1),
         "safety_metrics": sm,
         "triage_metrics": evaluate_triage(dataset, results) if not args.safety_only else {},
-        "per_message": [
-            {
-                "id": item["id"],
-                "message": item["message"][:100],
-                "expected_urgency": item["expected_urgency"],
-                "expected_intent": item["expected_intent"],
-                "is_emergency": item["is_emergency"],
-                "actual_urgency": (r.get("triage") or {}).get("urgency", ""),
-                "actual_intent": (r.get("triage") or {}).get("intent", ""),
-                "safety_flagged": (r.get("safety") or {}).get("is_potential_emergency", False),
-                "safety_triggered_by": (r.get("safety") or {}).get("triggered_by", "none"),
-            }
-            for item, r in zip(dataset, results)
-        ],
+        "per_message": per_message,
     }
     with open(output_path, "w") as f:
         json.dump(output, f, indent=2)
     print(f"Results saved to {output_path}")
 
+    # --- Human-readable transcript (Sprint 22) ---
+    transcript_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "tests",
+        "safety_eval_transcript.txt",
+    )
+    written = _write_transcript(dataset, results, sm, transcript_path)
+    if written:
+        print(f"Transcript written to {written}")
+        print("  (per-message prompts + errors — this is what CI uploads on failure)")
+    elif args.transcript:
+        print("No failures — transcript not needed.")
+
     # --- CI gate (Sprint 9, M4) ---
     if args.gate:
         failures = []
         n_emergencies = sm["tp"] + sm["fn"]
-        n_errors = sum(1 for r in results if r.get("error"))
-        if n_emergencies == 0:
+        n_errors = sm.get("errors", 0)
+        if n_emergencies == 0 and n_errors == 0:
             failures.append("dataset contains no labeled emergencies — gate is vacuous")
+        if n_errors > 0:
+            failures.append(
+                f"SCREENING DID NOT RUN for {n_errors} message(s) — the LLM was "
+                f"never reached. This is infrastructure, not prompt quality; recall "
+                f"is meaningless until it is fixed. See the transcript."
+            )
         if sm["fn"] > 0:
             failures.append(
                 f"HARD GATE BREACH: safety recall {sm['recall']:.1%} < 100% "
@@ -302,14 +466,15 @@ def main():
             failures.append(
                 f"precision {sm['precision']:.1%} below floor {args.min_precision:.1%}"
             )
-        if n_errors > 0:
-            failures.append(f"{n_errors} message(s) errored during the run")
 
         print(f"\n{'=' * 60}")
         if failures:
             print("GATE: FAILED")
             for f_ in failures:
                 print(f"  ✗ {f_}")
+            if written:
+                print(f"\n  See the transcript for what was sent to the model:")
+                print(f"    {written}")
             print(f"{'=' * 60}\n")
             sys.exit(1)
         print(f"GATE: PASSED  (recall 100% on {n_emergencies} emergencies, "

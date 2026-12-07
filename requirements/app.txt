@@ -3,13 +3,18 @@
 # in-process fallback tools keep working (fail-open convention).
 -r base.txt
 streamlit>=1.28.0
-google-genai>=0.3.0
+google-genai>=0.3.0,<3
+# Sprint 22: was `google-genai>=0.3.0` alone, which resolved to 3.7.0 in CI and
+# broke the safety screen (every call raised ClientError, swallowed by the
+# fail-open path -> the safety gate reported a 0% recall outage as 5 missed
+# emergencies). Never re-widen this without re-running
+# `scripts/check_dependency_pins.py` and the safety gate.
 supabase>=2.0.0
 langgraph>=0.2.0
 langgraph-checkpoint-sqlite>=1.0.0
 langgraph-checkpoint-postgres>=2.0.0
 psycopg[binary]>=3.1.0
-langchain-google-genai>=2.0.0
+langchain-google-genai>=2.0.0,<5
 chromadb>=0.4.0
 chroma-mcp-server>=0.2.0
 # Pin <2: the app image runs `python -m mcp_tools.mcp_server` as a stdio

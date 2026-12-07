@@ -28,6 +28,10 @@ data/checkpoints.db
 data/checkpoints.db-shm
 data/checkpoints.db-wal
 
+# Safety-eval transcript — regenerated per run, only written when the gate fails.
+# CI uploads it as an artifact; committing a stale one would hide the signal.
+tests/safety_eval_transcript.txt
+
 # Terraform (state lives in S3; local runs must not leak it into git)
 **/.terraform/*
 *.tfstate

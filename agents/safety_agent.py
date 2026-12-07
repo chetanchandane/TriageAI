@@ -58,8 +58,14 @@ Patient message:
 
 
 def _get_genai_client():
-    """Return a configured Gemini client, or None if unavailable."""
-    api_key = os.environ.get("LLM_GEMINI_API_KEY")
+    """Return a configured Gemini client, or None if unavailable.
+
+    Sprint 22: the key is .strip()ed. A key pasted into GitHub secrets with a
+    trailing newline/space is sent verbatim and Gemini answers
+    "API key not valid. Please pass a valid API key." — indistinguishable from a
+    genuinely wrong key, and it cost a full CI cycle to diagnose.
+    """
+    api_key = (os.environ.get("LLM_GEMINI_API_KEY") or "").strip()
     if not api_key:
         return None
     try:
@@ -72,8 +78,16 @@ def _get_genai_client():
 def _llm_call(prompt: str) -> SafetyResult:
     """
     Run a single Gemini structured-output call with the given prompt.
-    On failure returns is_potential_emergency=False — an LLM outage should
-    not create false positives; the triage agent will still assess the case.
+
+    On failure returns is_potential_emergency=False (an LLM outage must never
+    manufacture false-positive emergencies) AND sets `error`, so the failure is
+    observable upstream instead of looking like a clean all-clear. Sprint 22:
+    before this, an unreachable API and a genuine "no emergency" were both
+    triggered_by="none" with error=None — the safety eval gate could not tell
+    them apart and reported a 0% recall outage as 5 missed emergencies.
+
+    Error strings are carried into the eval transcript, so they must never
+    contain the API key.
     """
     client = _get_genai_client()
     if not client:
@@ -81,6 +95,7 @@ def _llm_call(prompt: str) -> SafetyResult:
             is_potential_emergency=False,
             reason="LLM not configured; screening unavailable.",
             triggered_by="none",
+            error="genai client unavailable (LLM_GEMINI_API_KEY missing or google-genai not importable)",
         )
     try:
         from schemas.schemas import SafetyResult as _SR
@@ -101,20 +116,43 @@ def _llm_call(prompt: str) -> SafetyResult:
                 ),
                 triggered_by="llm" if out.is_potential_emergency else "none",
             )
-    except Exception:
-        pass
-
-    # LLM failure — do NOT default to True (avoids false positives from outages)
-    return SafetyResult(
-        is_potential_emergency=False,
-        reason="LLM screening unavailable.",
-        triggered_by="none",
-    )
+        # Call succeeded but the SDK produced no parsed object — schema/output drift.
+        return SafetyResult(
+            is_potential_emergency=False,
+            reason="LLM screening returned no parsable result.",
+            triggered_by="none",
+            error=(
+                "response.parsed was None (model returned no structured output); "
+                f"finish_reason={getattr(response.candidates[0], 'finish_reason', 'unknown') if response.candidates else 'no candidates'}"
+            ),
+        )
+    except Exception as e:
+        return SafetyResult(
+            is_potential_emergency=False,
+            reason="LLM screening unavailable.",
+            triggered_by="none",
+            error=f"{type(e).__module__}.{type(e).__name__}: {e}",
+        )
 
 
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
+
+def render_screening_prompt(patient_message: str) -> str:
+    """Render the exact prompt sent to the LLM for a patient message.
+
+    Single source of truth for the eval transcript: PHI redaction and the
+    2000-char truncation happen here and nowhere else, so the transcript shows
+    what the model actually received rather than a re-derivation that can drift
+    from screen_for_emergency.
+    """
+    from app.phi_redaction import redact_phi
+
+    text = (patient_message or "").strip()
+    safe_text = redact_phi(text)
+    return _SCREENING_PROMPT.format(text=safe_text[:2000])
+
 
 @traceable
 def screen_for_emergency(patient_message: str) -> SafetyResult:
@@ -127,6 +165,10 @@ def screen_for_emergency(patient_message: str) -> SafetyResult:
     Returns a SafetyResult where triggered_by signals the result:
       "llm"   — LLM confirmed active emergency → short-circuit the graph
       "none"  — LLM found no active emergency  → normal triage flow
+
+    Sprint 22: `error` is set when screening could not run at all (outage,
+    bad key, schema drift). Callers must check it before treating a False as
+    a genuine all-clear.
     """
     text = (patient_message or "").strip()
     if not text:
@@ -136,9 +178,4 @@ def screen_for_emergency(patient_message: str) -> SafetyResult:
             triggered_by="none",
         )
 
-    # Redact PHI before sending to external LLM
-    from app.phi_redaction import redact_phi
-    safe_text = redact_phi(text)
-
-    prompt = _SCREENING_PROMPT.format(text=safe_text[:2000])
-    return _llm_call(prompt)
+    return _llm_call(render_screening_prompt(text))
