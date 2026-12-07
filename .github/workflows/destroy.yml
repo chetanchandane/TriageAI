@@ -27,14 +27,18 @@ jobs:
         with:
           terraform_version: "1.6.0"
       - name: Terraform Init
-        run: |
-          terraform init
-          working-directory: infra/envs/prod
+        working-directory: infra/envs/prod
+        run: terraform init
       - name: Terraform Destroy
+        working-directory: infra/envs/prod
         run: |
           terraform destroy -auto-approve \
             -var="github_repository=${{ github.repository }}" \
-            working-directory: infra/envs/prod
+            -var="llm_gemini_api_key=${{ secrets.LLM_GEMINI_API_KEY }}" \
+            -var="resend_api_key=${{ secrets.RESEND_API_KEY }}" \
+            -var="supabase_url=${{ secrets.SUPABASE_URL }}" \
+            -var="supabase_anon_key=${{ secrets.SUPABASE_ANON_KEY }}" \
+            -var="supabase_service_role=${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}"
       - name: Notify complete
         run: |
           echo "Infrastructure destroyed successfully."

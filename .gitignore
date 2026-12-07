@@ -28,5 +28,11 @@ data/checkpoints.db
 data/checkpoints.db-shm
 data/checkpoints.db-wal
 
+# Terraform (state lives in S3; local runs must not leak it into git)
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+
 .DS_Store
 alphaeval.md

@@ -71,24 +71,11 @@ jobs:
         run: |
           docker build -t ${{ steps.login-ecr.outputs.registry }}/triageai-app:${{ github.sha }} -f Dockerfile .
           docker push ${{ steps.login-ecr.outputs.registry }}/triageai-app:${{ github.sha }}
-      - name: Build and push MCP image
-        run: |
-          docker build -t ${{ steps.login-ecr.outputs.registry }}/triageai-mcp:${{ github.sha }} -f Dockerfile.mcp .
-          docker push ${{ steps.login-ecr.outputs.registry }}/triageai-mcp:${{ github.sha }}
-      - name: Smoke test MCP /health
-        run: |
-          # NOTE: no --rm — a crashed container must still be inspectable via
-          # `docker logs mcp` on the failure path below.
-          docker run -d -p 8000:8000 -e MCP_AUTH_TOKEN=test-token --name mcp ${{ steps.login-ecr.outputs.registry }}/triageai-mcp:${{ github.sha }}
-          ok=0
-          for i in $(seq 1 30); do
-            if curl -fsS http://localhost:8000/health > /dev/null 2>&1; then ok=1; break; fi
-            sleep 2
-          done
-          if [ "$ok" != "1" ]; then echo "MCP /health never came up"; docker logs mcp; exit 1; fi
-          docker stop mcp
-          docker rm mcp
-          echo "MCP smoke test passed"
+      # Note: the MCP image is no longer pushed. Sprint 20 dropped the ECS MCP
+      # service — the app runs MCP servers as local stdio subprocesses, so
+      # there is no consumer for a deployed triageai-mcp image. CI still builds
+      # Dockerfile.mcp as a regression test (build-mcp job), it just doesn't
+      # publish anywhere.
 
   deploy:
     runs-on: ubuntu-latest
@@ -108,22 +95,34 @@ jobs:
         with:
           terraform_version: "1.6.0"
       - name: Terraform Init
-        run: |
-          terraform init
-          working-directory: infra/envs/prod
+        working-directory: infra/envs/prod
+        run: terraform init
       - name: Terraform Plan
+        working-directory: infra/envs/prod
         run: |
-          terraform plan -var="image_tag=${{ github.sha }}" \
+          terraform plan \
+            -var="image_tag=${{ github.sha }}" \
             -var="github_repository=${{ github.repository }}" \
-            working-directory: infra/envs/prod
+            -var="llm_gemini_api_key=${{ secrets.LLM_GEMINI_API_KEY }}" \
+            -var="resend_api_key=${{ secrets.RESEND_API_KEY }}" \
+            -var="supabase_url=${{ secrets.SUPABASE_URL }}" \
+            -var="supabase_anon_key=${{ secrets.SUPABASE_ANON_KEY }}" \
+            -var="supabase_service_role=${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}"
       - name: Terraform Apply
+        working-directory: infra/envs/prod
         run: |
-          terraform apply -auto-approve -var="image_tag=${{ github.sha }}" \
+          terraform apply -auto-approve \
+            -var="image_tag=${{ github.sha }}" \
             -var="github_repository=${{ github.repository }}" \
-            working-directory: infra/envs/prod
+            -var="llm_gemini_api_key=${{ secrets.LLM_GEMINI_API_KEY }}" \
+            -var="resend_api_key=${{ secrets.RESEND_API_KEY }}" \
+            -var="supabase_url=${{ secrets.SUPABASE_URL }}" \
+            -var="supabase_anon_key=${{ secrets.SUPABASE_ANON_KEY }}" \
+            -var="supabase_service_role=${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}"
       - name: Smoke test deployment
+        working-directory: infra/envs/prod
         run: |
-          APP_URL=$(terraform output -raw app_runner_url working-directory: infra/envs/prod)
+          APP_URL=$(terraform output -raw app_runner_url)
           echo "App Runner URL: $APP_URL"
           ok=0
           for i in $(seq 1 30); do

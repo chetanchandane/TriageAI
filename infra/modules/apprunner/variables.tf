@@ -15,12 +15,6 @@ variable "image_tag" {
   default     = "latest"
 }
 
-variable "vpc_connector_arn" {
-  description = "ARN of the VPC connector for internal MCP access"
-  type        = string
-  default     = ""
-}
-
 variable "environment_variables" {
   description = "Map of environment variables for the app"
   type        = map(string)

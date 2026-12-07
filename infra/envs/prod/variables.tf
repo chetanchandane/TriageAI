@@ -27,12 +27,6 @@ variable "llm_model" {
   default     = "gemini-2.5-pro"
 }
 
-variable "mcp_auth_token" {
-  description = "MCP server bearer token (SecureString in SSM)"
-  type        = string
-  sensitive   = true
-}
-
 variable "resend_api_key" {
   description = "Resend API key (SecureString in SSM)"
   type        = string
@@ -75,12 +69,6 @@ variable "redis_url" {
   type        = string
   sensitive   = true
   default     = ""
-}
-
-variable "private_subnet_ids" {
-  description = "List of private subnet IDs for ECS tasks"
-  type        = list(string)
-  default     = []
 }
 
 variable "otel_enabled" {

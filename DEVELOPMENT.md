@@ -291,3 +291,33 @@ It tracks *why* you made certain decisions—this is what professors love to see
   - `_compile_graph()` takes no args now; streaming `_NODE_LABELS` lost the two dead entries and gained `context_prep`.
   Decision: every deleted symbol had no remaining caller (verified by repo-wide grep). MCP tools are now invoked strictly in-process by `context_prep_node` and the write nodes — discovered MCP tools serve as a connectivity gate, not a binding source. Rejected alternative: keep `impl_tools` "as fallback" — unreachable code that silently rotted once is how the F821 happened; a regression test (`test_graph_has_no_dead_nodes`) now pins the node set.
   - Tests: 17/17 passing (19 → 17: two checklist-gate tests deleted, one dead-node regression test added).
+
+## Sprint 21 Progress: Terraform Phase A — validation fixes + drop ECS MCP (Dec 2026)
+
+- [X] **Dropped the ECS Fargate MCP service (`infra/envs/prod`, `infra/modules/ecs-mcp` deleted) — Sprint 21 (Dec 2026)** — Removed the `ecs-mcp` module, `aws_vpc_connector`, the MCP security group, subnet data-sources/locals, `private_subnet_ids` and `mcp_auth_token` variables, the `ecs_service_arn` output, the OIDC role's ECS policy, `triageai-mcp` ECR repo, and `MCP_SERVER_URL`/`MCP_AUTH_TOKEN` app env vars. `deploy.yml` no longer builds/pushes the MCP image (CI's `build-mcp` job still builds `Dockerfile.mcp` as a regression test).
+  Decision: after the single-shot restructure the app never calls a networked MCP server — `context_prep_node` and the write nodes call `mcp_tools.*` in-process, and the app image runs both MCP servers as local stdio subprocesses. The internal service had no consumer, and its DNS name (`triageai-mcp.internal`) was never wired (no Cloud Map namespace existed), so the config was a dead letter anyway. Rejected: adding Cloud Map to "keep the plan" — paying ~$1–3/mo for a service with zero callers.
+
+- [X] **Duplicate declaration cleanup (all 6 module/env dirs) — Sprint 21 (Dec 2026)** — Each module and `envs/prod` declared its `variable`/`output` blocks in BOTH `main.tf` and `variables.tf`/`outputs.tf` (22 duplicates). Kept the dedicated files (canonical convention); `main.tf` retains resources and locals only. Also removed `ssm`'s never-used `parameter_names` variable.
+  Decision: Terraform treats duplicates as hard errors (23 diagnostics blocked `terraform validate` entirely), and the two `resend_api_key` copies had already drifted (one had a default, one didn't) — the exact failure mode split files cause.
+
+- [X] **Resource-type/schema fixes verified against provider hashicorp/aws 5.100.0 — Sprint 21 (Dec 2026)** —
+  - `aws_vpc_connector` → `aws_apprunner_vpc_connector` (old type does not exist; whole resource removed with ECS).
+  - `aws_apprunner_auto_scaling_configuration` → `aws_apprunner_auto_scaling_configuration_version` (same).
+  - `health_check` block → `health_check_configuration`, `failure_threshold` → `unhealthy_threshold` (service never started with the old keys).
+  - Service `auto_scaling_configuration_name` (invalid) → `auto_scaling_configuration_arn` referencing the real resource.
+  - Deleted placeholder `aws_apprunner_service.app_env` (bare `count`, no body — failed validation).
+  - ECR `lifecycle_policy` block → separate `aws_ecr_lifecycle_policy` resource (block form removed from the provider).
+  - Added required `image_repository_type = "ECR"` (was a validation error; the old config could never have applied).
+  - Removed `launch_type = "FARGATE"` from the ECS service (mutually exclusive with `capacity_provider_strategy`) — moot now with ECS gone.
+  - SSM outputs: `[*]` splat on a `for_each` resource → explicit `for` expressions.
+  - Invalid HCL `tag:Name = "*private*"` and phantom `data.aws_subnets.default` — removed with the subnet plumbing.
+  Decision: every one of these is a config that fails at `terraform validate` or `terraform plan`, so nothing here changes runtime behavior yet — this is what lets Deploy reach the Terraform stage instead of dying at lint. Verified with `terraform validate` (Success) and `terraform fmt -check` (clean) in `infra/envs/prod`.
+
+- [X] **`deploy.yml`/`destroy.yml` Terraform steps corrected — Sprint 21 (Dec 2026)** — `working-directory:` was written INSIDE `run:` shell blocks (so terraform ran at the repo root and treated the path as a literal argument). Moved to the step level where GitHub Actions reads it; fixed the `terraform output ... working-directory:` soup; added the required secret-backed `-var`s (llm/resend/supabase) — plan/apply would have failed on missing required variables otherwise. Removed the MCP image push + MCP smoke test from `build-and-push`.
+
+- [X] **`.gitignore` — Terraform artifacts — Sprint 21 (Dec 2026)** — Added `**/.terraform/*`, `*.tfstate`, `*.tfstate.*`, `*.tfvars`. State lives in S3 (`triageai-terraform-state`, verified: lock table ACTIVE with `LockID`, bucket versioning currently OFF — enable before first real apply).
+
+**Still open (Phase B/C — NOT done here):**
+  - Secret injection: App Runner env vars still carry SSM *paths* as plain values (`LLM_GEMINI_API_KEY = "/triageai/..."`). Needs `runtime_environment_secrets` + `valueFrom` + an App Runner instance role with `ssm:GetParameter`, and the equivalent ECS-side grant is gone with ECS. Do not apply before this is fixed — the app would read path strings as keys.
+  - Bootstrap: nothing is deployed yet (state bucket empty, no triageai ECR/App Runner/SSM in us-east-2). First `terraform apply` needs admin credentials (OIDC role only has `apprunner:StartDeployment` + ECR push — it cannot create IAM/SSM/ECR). It will spend real money (~$3.50/mo App Runner per plan) — cost approval required before running it.
+  - `keep-warm.yml` still pings `APP_RUNNER_URL` secret (harmless until set).

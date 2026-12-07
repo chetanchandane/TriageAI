@@ -1,36 +1,9 @@
 # IAM OIDC module - GitHub Actions authentication for TriageAI
 # Creates an OIDC provider for GitHub and an IAM role that GitHub Actions can assume
 
-variable "repository" {
-  description = "GitHub repository in format owner/repo"
-  type        = string
-}
-
-variable "branch" {
-  description = "GitHub branch allowed to assume the role"
-  type        = string
-  default     = "main"
-}
-
-variable "region" {
-  description = "AWS region"
-  type        = string
-  default     = "us-east-2"
-}
-
 # ECR repository ARNs for push/pull permissions
-variable "ecr_repository_arns" {
-  description = "List of ECR repository ARNs"
-  type        = list(string)
-  default     = []
-}
 
 # App Runner service ARN for deployment permissions
-variable "apprunner_service_arn" {
-  description = "ARN of the App Runner service"
-  type        = string
-  default     = ""
-}
 
 # OIDC Provider for GitHub Actions
 resource "aws_iam_openid_connect_provider" "github" {
@@ -48,7 +21,7 @@ resource "aws_iam_openid_connect_provider" "github" {
 
 # IAM Role for GitHub Actions
 resource "aws_iam_role" "github_actions" {
-  name               = "triageai-github-actions"
+  name = "triageai-github-actions"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -131,30 +104,6 @@ resource "aws_iam_role_policy" "apprunner" {
   })
 }
 
-# ECS deployment permissions
-resource "aws_iam_role_policy" "ecs" {
-  name = "triageai-github-actions-ecs"
-  role = aws_iam_role.github_actions.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Action = [
-          "ecs:UpdateService",
-          "ecs:DescribeServices",
-          "ecs:DescribeTaskDefinition",
-          "ecs:RegisterTaskDefinition",
-          "ecs:ListTasks",
-          "ecs:DescribeTasks"
-        ]
-        Resource = "*"
-      }
-    ]
-  })
-}
-
 # CloudWatch Logs permissions (for deployment logging)
 resource "aws_iam_role_policy" "logs" {
   name = "triageai-github-actions-logs"
@@ -174,19 +123,4 @@ resource "aws_iam_role_policy" "logs" {
       }
     ]
   })
-}
-
-output "role_arn" {
-  description = "ARN of the IAM role for GitHub Actions"
-  value       = aws_iam_role.github_actions.arn
-}
-
-output "role_name" {
-  description = "Name of the IAM role for GitHub Actions"
-  value       = aws_iam_role.github_actions.name
-}
-
-output "oidc_provider_arn" {
-  description = "ARN of the OIDC provider"
-  value       = aws_iam_openid_connect_provider.github.arn
 }
