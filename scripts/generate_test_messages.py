@@ -137,7 +137,7 @@ def generate_messages_for_category(category: str, count: int, max_retries: int =
     from google import genai
 
     api_key = os.environ.get("LLM_GEMINI_API_KEY")
-    _LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-2.5-flash")
+    _LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-3.8-flash")
     client = genai.Client(api_key=api_key)
 
     config = CATEGORY_PROMPTS[category]

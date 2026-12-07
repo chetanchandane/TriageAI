@@ -73,7 +73,7 @@ def run_context_triage(patient_message: str, patient_history: str) -> dict:
         return {"urgency": "NORMAL", "confidence": 0.0, "reasoning": "API key not configured"}
 
     client = genai.Client(api_key=api_key)
-    model = os.environ.get("LLM_MODEL", "gemini-2.5-flash")
+    model = os.environ.get("LLM_MODEL", "gemini-3.8-flash")
 
     prompt = TRIAGE_PROMPT.format(
         patient_history=patient_history.strip(),
@@ -114,7 +114,7 @@ def main():
     print("Context-Urgency Evaluation Harness")
     print(f"{'=' * 60}")
     print(f"Dataset: {len(dataset)} cases")
-    print(f"Model:   {os.environ.get('LLM_MODEL', 'gemini-2.5-flash')}")
+    print(f"Model:   {os.environ.get('LLM_MODEL', 'gemini-3.8-flash')}")
     print()
 
     results = []
@@ -205,7 +205,7 @@ def main():
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "dataset": args.dataset,
             "num_cases": total,
-            "model": os.environ.get("LLM_MODEL", "gemini-2.5-flash"),
+            "model": os.environ.get("LLM_MODEL", "gemini-3.8-flash"),
             "urgency_exact": round(urgency_correct / total, 3) if total else 0,
             "urgency_within_one": round(urgency_within_one / total, 3) if total else 0,
             "high_or_above_catch": round(high_or_above_caught / total, 3) if total else 0,

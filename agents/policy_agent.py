@@ -33,7 +33,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-_LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-2.5-pro")
+_LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-3.8-flash")
 
 VECTOR_STORE_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

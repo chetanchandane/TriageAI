@@ -357,3 +357,20 @@ recall 0.0%. That looked like five emergencies missed. It was not.
   1. An LLM outage must never produce a false-positive emergency (fail-open on `is_potential_emergency`).
   2. An LLM outage must also never *look* like a passed safety gate (fail-loud on `error`).
   3. Safety recall 1.00 is never loosened to make CI green — fix the code or the infra.
+
+## Sprint 23 Progress: The Model Was Retired, Not the Key (Dec 2026)
+
+- [X] **Safety gate failed again — transcript named the real cause in one run — Sprint 23 (Dec 2026)** — After Sprint 22 shipped, the gate failed with 26 errors instead of a misleading recall number, and the uploaded transcript's first per-message entry read:
+  `404 NOT_FOUND: This model models/gemini-2.5-pro is no longer available to new users. Please update your code to use models/gemini-3.8-flash...`
+  **`gemini-2.5-pro` had been retired for this account.** Authentication passed (a bad key returns `400 API_KEY_INVALID`; we got 404 about the model, which only happens post-auth), so the key was never the problem.
+  Decision: this is the exact failure Sprint 22's transcript was built for — a blind gate would have shown "26 errors" with no cause, and Sprint 22's first draft banner would have pointed at the key (it guessed key/SDK/network). The raw error carried the diagnosis; the diagnostic layer now classifies from the actual error text instead of speculating.
+
+- [X] **Third same-class failure this session: expired assumptions baked as defaults — Sprint 23 (Dec 2026)** — `mcp>=1.9.0` resolved to 2.3.0 (breaking rename), `google-genai>=0.3.0` resolved to 3.7.0 (safety calls started failing), and now a hardcoded model id retired by Google with no notice to us. All three are "a value frozen at authoring time that the outside world invalidated silently".
+  Decision: model ids replaced everywhere with `gemini-3.8-flash` (the replacement the API's own 404 body names): 14 `gemini-2.5-pro` defaults + 5 `gemini-2.5-flash` defaults across `agents/*.py`, `graph/nodes.py`, `config.py`, `infra/envs/prod/variables.tf`, `.env.example`, `.env`, `load_test.py`, `generate_test_messages.py`, `run_context_urgency_eval.py`, plus the doc references in CLAUDE.md/AGENTS.md/codebase-summary.md. `LLM_MODEL` still overrides everything — the default is the only thing that changed.
+  Rejected alternative: only bumping the CI-facing default and leaving script defaults — the next load-test or eval run would have failed the same way.
+
+- [X] **Transcript banner now classifies from the actual error — Sprint 23 (Dec 2026)** — The banner inspects the joined error text and emits `[DETECTED] MODEL NOT AVAILABLE (404)`, `[DETECTED] INVALID API KEY (400/401)`, `[DETECTED] QUOTA / RATE LIMIT (429)`, or `[UNCLASSIFIED]` with the raw line preserved, then lists generic causes only as a fallback.
+  Decision: Sprint 22's banner hardcoded three guesses and missed the real cause on its first live use. Guessing is what got corrected; the error text already contains the answer, so the banner's job is to confirm it loudly, not to speculate.
+
+- [X] **Corrected Sprint 22's wrong key-shape assumption — Sprint 23 (Dec 2026)** — The CI key-shape check and its comment claimed Google keys are 39 chars starting `AIza`. The working key is **53 chars starting `AQ.A`**. The check now records shape and flags whitespace only; it no longer asserts a format.
+  Decision: an incorrect "expected format" comment is worse than no comment — a future reader would have misdiagnosed a healthy key. Record the observation, don't encode the wrong rule.

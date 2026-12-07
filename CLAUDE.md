@@ -71,7 +71,7 @@ The graph is defined in `graph/workflow.py` (`_compile_graph`); node functions a
 1. **`google.genai` (`genai.Client(...).models.generate_content`)** — used for structured `response_schema=` output in `safety_agent`, `triage_agent`, `policy_agent`, and `synthesis_node`'s `_structured_extraction`.
 2. **`langchain_google_genai.ChatGoogleGenerativeAI`** — used only in `graph/nodes.py` because LangGraph's `ToolNode` and `.bind_tools()` require LangChain message types.
 
-The model is read from `LLM_MODEL` (default `gemini-2.5-pro`) in every module — change the env var, not the code, to switch models. The API key is `LLM_GEMINI_API_KEY` (graph nodes also accept `GOOGLE_API_KEY` as a fallback).
+The model is read from `LLM_MODEL` (default `gemini-3.8-flash`) in every module — change the env var, not the code, to switch models. The API key is `LLM_GEMINI_API_KEY` (graph nodes also accept `GOOGLE_API_KEY` as a fallback).
 
 ### Layered graceful degradation
 The system is built to run with only `LLM_GEMINI_API_KEY` set. Every external dependency falls back silently:

@@ -58,7 +58,7 @@ _DEFAULTS: dict[str, object] = {
     # LLM
     "llm_gemini_api_key": "",
     "google_api_key": "",
-    "llm_model": "gemini-2.5-pro",
+    "llm_model": "gemini-3.8-flash",
     # Persistence
     "database_url": "",
     # Supabase
@@ -99,7 +99,7 @@ try:
 
         llm_gemini_api_key: str = ""
         google_api_key: str = ""
-        llm_model: str = "gemini-2.5-pro"
+        llm_model: str = "gemini-3.8-flash"
         database_url: str = ""
         supabase_url: str = ""
         supabase_anon_key: str = ""

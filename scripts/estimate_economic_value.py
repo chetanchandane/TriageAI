@@ -39,7 +39,7 @@ load_dotenv()
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TASKS_DIR = os.path.join(ROOT, "benchmark", "tasks")
 
-_LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-2.5-pro")
+_LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-3.8-flash")
 
 # Heuristic table: (role, minutes-to-handle-manually, loaded hourly rate USD).
 # Minutes reflect the full manual loop for one portal message: read, chart

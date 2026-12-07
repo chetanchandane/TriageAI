@@ -226,7 +226,7 @@ Not pytest fixtures — plain functions with a hand-rolled `main()` runner (`pyt
 1. **`google.genai`** (`genai.Client(...).models.generate_content`) — used wherever `response_schema=` structured output is needed: `safety_agent`, `triage_agent`, `policy_agent`, and `synthesis_node._structured_extraction`.
 2. **`langchain_google_genai.ChatGoogleGenerativeAI`** — used only in `graph/nodes.py`, because LangGraph's `ToolNode` and `.bind_tools()` require LangChain message types.
 
-Model is read from `LLM_MODEL` env var (default `gemini-2.5-pro`) in every module — **change the env var to switch models, not the code**. API key is `LLM_GEMINI_API_KEY` (graph nodes also accept `GOOGLE_API_KEY` as a fallback).
+Model is read from `LLM_MODEL` env var (default `gemini-3.8-flash`) in every module — **change the env var to switch models, not the code**. API key is `LLM_GEMINI_API_KEY` (graph nodes also accept `GOOGLE_API_KEY` as a fallback).
 
 ---
 

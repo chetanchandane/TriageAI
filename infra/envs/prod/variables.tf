@@ -24,7 +24,7 @@ variable "llm_gemini_api_key" {
 variable "llm_model" {
   description = "Gemini model name"
   type        = string
-  default     = "gemini-2.5-pro"
+  default     = "gemini-3.8-flash"
 }
 
 variable "resend_api_key" {

@@ -49,8 +49,10 @@ jobs:
             echo "LLM_GEMINI_API_KEY not set — safety gate SKIPPED"
             exit 0
           fi
-          # Sprint 22: key SHAPE only (never the key) — catches a secret pasted
-          # with a trailing newline before it costs another CI cycle.
+          # Sprint 23: key SHAPE only (never the key) — records length/prefix and
+          # flags a secret pasted with whitespace. Shape only; we do not assert a
+          # format (the working key is 53 chars starting 'AQ.A', not the 39-char
+          # 'AIza' form Sprint 22 assumed).
           python - <<'PY'
           import os
           k = os.environ.get("LLM_GEMINI_API_KEY", "")

@@ -26,7 +26,7 @@ from graph.state import TriageWorkflowState
 
 load_dotenv()
 
-_LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-2.5-pro")
+_LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-3.8-flash")
 
 
 # ---------------------------------------------------------------------------

@@ -132,13 +132,39 @@ def _write_transcript(dataset, results, sm, output_path) -> str | None:
     n_err = sum(1 for _, r in flagged
                 if _verdict(_, r) == "error")
     if n_err == len(flagged) and n_err > 0:
+        # Classify from the ACTUAL error text rather than guessing: Sprint 23's
+        # first banner listed key/SDK/network and missed the real cause (a
+        # retired model id, surfaced as 404 NOT_FOUND). The raw error carried
+        # the diagnosis; the banner should confirm it, not speculate.
+        errors = " | ".join(
+            str((r.get("safety") or {}).get("error") or r.get("error") or "")
+            for _, r in flagged
+        )
         lines.append("!" * 78)
         lines.append("! EVERY FAILURE IS AN ERROR — screening never ran.")
-        lines.append("! This is NOT a prompt-quality problem. Likely causes, in order:")
+        lines.append("! This is NOT a prompt-quality problem. Classified from the errors:\n")
+        if "404" in errors and ("model" in errors.lower() or "NOT_FOUND" in errors):
+            lines.append("!   [DETECTED] MODEL NOT AVAILABLE (404)")
+            lines.append("!     The configured LLM_MODEL does not exist for this account.")
+            lines.append("!     Gemini retires model ids without notice. Set LLM_MODEL to a")
+            lines.append("!     model this account can use (the 404 body names the replacement).")
+            lines.append("!     Defaults live in: agents/*.py, graph/nodes.py, config.py,")
+            lines.append("!     infra/envs/prod/variables.tf, .env.example")
+        elif "API_KEY_INVALID" in errors or "401" in errors or "API key not valid" in errors:
+            lines.append("!   [DETECTED] INVALID API KEY (400/401)")
+            lines.append("!     LLM_GEMINI_API_KEY is wrong, expired, or truncated in GitHub Secrets.")
+        elif "429" in errors or "quota" in errors.lower() or "RESOURCE_EXHAUSTED" in errors:
+            lines.append("!   [DETECTED] QUOTA / RATE LIMIT (429)")
+            lines.append("!     Exceeded Gemini quota for this key, or the project has no quota.")
+        else:
+            lines.append("!   [UNCLASSIFIED] — read the raw ERROR line(s) below.")
+        lines.append("!")
+        lines.append("! Generic causes if the classification above is wrong:")
         lines.append("!   1. LLM_GEMINI_API_KEY missing/invalid/expired   -> check the secret")
         lines.append("!   2. google-genai SDK drift (unpinned)            -> check the error text")
         lines.append("!   3. Network egress / quota exhausted             -> check the error text")
-        lines.append("! Fix the error above FIRST, then re-run — do not tune the prompt.")
+        lines.append("!")
+        lines.append("! Fix the error FIRST, then re-run — do not tune the prompt.")
         lines.append("!" * 78)
         lines.append("")
 

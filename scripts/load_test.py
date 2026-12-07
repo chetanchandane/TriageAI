@@ -119,7 +119,7 @@ def _auto_answer(question: str, original_message: str) -> str:
     Falls back to a generic reply if the API is unavailable.
     """
     api_key = os.environ.get("LLM_GEMINI_API_KEY")
-    model = os.environ.get("LLM_MODEL", "gemini-2.5-flash")
+    model = os.environ.get("LLM_MODEL", "gemini-3.8-flash")
     if not api_key:
         return "It started a few days ago, moderate severity, no other symptoms."
 

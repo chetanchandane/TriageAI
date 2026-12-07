@@ -133,10 +133,11 @@ jobs:
             echo "::warning::LLM_GEMINI_API_KEY secret not set — safety gate SKIPPED"
             exit 0
           fi
-          # Sprint 22: print key SHAPE (never the key) so a malformed secret is
-          # obvious without another CI cycle. Google API keys are 39 chars,
-          # start "AIza". Extra length/whitespace => the secret was pasted with
-          # a trailing newline.
+          # Sprint 23: print key SHAPE (never the key) so a malformed secret is
+          # obvious without another CI cycle. Sprint 22 guessed keys must be
+          # 39 chars starting "AIza" — wrong; the working key here is 53 chars
+          # starting "AQ.A". Record the shape rather than assert a format, and
+          # flag surrounding whitespace (a paste error that 400s in Gemini).
           python - <<'PY'
           import os
           k = os.environ.get("LLM_GEMINI_API_KEY", "")
